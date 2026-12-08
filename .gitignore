@@ -1,0 +1,25 @@
+# Everything local-only lives here: virtual env, datasets, company exports,
+# training runs, research notes, scratch files. Never committed.
+.local/
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+htmlcov/
+
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+
+# Secrets and environment files
+.env
+.env.*
