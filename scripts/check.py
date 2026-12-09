@@ -6,6 +6,7 @@ Run it before every commit:
     python scripts/check.py                 all checks on the current interpreter
     python scripts/check.py --fix           let ruff rewrite what it can first
     python scripts/check.py --all-pythons   also run the tests on 3.12, 3.13 and 3.14 (needs uv)
+    python scripts/check.py --slow          also run the slow tests (large benchmark instances)
 
 Python 3.12 and 3.13 must pass. 3.14 is tried and allowed to fail.
 """
@@ -53,6 +54,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--fix", action="store_true", help="let ruff format and fix first")
     parser.add_argument("--all-pythons", action="store_true", help="test on every supported Python")
+    parser.add_argument("--slow", action="store_true", help="also run the tests marked slow")
     arguments = parser.parse_args()
 
     python = [sys.executable, "-m"]
@@ -66,6 +68,8 @@ def main() -> int:
         "types": run("types", [*python, "mypy"]),
         "tests": run("tests", [*python, "pytest"]),
     }
+    if arguments.slow:
+        results["slow tests"] = run("slow tests", [*python, "pytest", "-m", "slow"])
     notes: list[str] = []
     if arguments.all_pythons:
         for version in REQUIRED_PYTHONS:
