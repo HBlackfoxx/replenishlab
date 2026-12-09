@@ -1,7 +1,9 @@
-"""Command line: ``validate``, ``synth`` and ``calibrate`` (FR-CLI-01 to FR-CLI-03)."""
+"""Command line: ``validate``, ``synth``, ``calibrate`` and ``train`` (FR-CLI-01 to FR-CLI-04)."""
 
 from __future__ import annotations
 
+import json
+from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
@@ -22,6 +24,7 @@ from replenishlab.schema import (
     load_dataset,
     write_reports,
 )
+from replenishlab.sim import ItemProfile
 from replenishlab.synth import generate_company, load_synth_config, write_company
 
 DEFAULT_RUNS_DIR = Path(".local") / "runs"
@@ -144,6 +147,13 @@ def calibrate(
             help="Folder for profiles and report. Default: .local/runs/<dataset>/calibrate.",
         ),
     ] = None,
+    policy: Annotated[
+        Path | None,
+        typer.Option(
+            "--policy",
+            help="A trained policy file: also report which items lie inside its training range.",
+        ),
+    ] = None,
 ) -> None:
     """Fit an item profile per item and check the simulator against the recorded history.
 
@@ -172,7 +182,93 @@ def calibrate(
     typer.echo(f"  profiles: {profiles_path}")
     typer.echo(f"  report:   {markdown_path}")
     typer.echo(f"            {json_path}")
+    if policy is not None:
+        _report_training_range(policy, calibration.profiles, out_dir)
     raise typer.Exit(1 if twin.status == "failed" else 0)
+
+
+def _report_training_range(policy_path: Path, profiles: Sequence[ItemProfile], out: Path) -> None:
+    """Write which items a trained policy may serve (FR-CAL-07)."""
+    try:
+        from replenishlab.learn import ArtifactError, check_policy_range, load_policy
+    except ImportError as error:
+        typer.echo(f"Error: reading a policy needs PyTorch ({error}).", err=True)
+        raise typer.Exit(2) from error
+    try:
+        checks = check_policy_range(load_policy(policy_path), profiles)
+    except ArtifactError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(2) from error
+    inside = sum(check.in_range for check in checks)
+    path = out / "training_range.json"
+    content = {
+        "policy": str(policy_path),
+        "items": len(checks),
+        "in_training_range": inside,
+        "checks": [check.as_dict() for check in checks],
+    }
+    path.write_text(json.dumps(content, indent=1) + "\n", encoding="utf-8", newline="\n")
+    typer.echo(
+        f"  training range: {inside} of {len(checks)} items lie inside what the policy was "
+        "trained on; the others should be served by a tuned classical policy"
+    )
+    typer.echo(f"            {path}")
+
+
+@app.command()
+def train(
+    config: Annotated[Path, typer.Option("--config", help="Training config (YAML).")],
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Folder for the policy. Default: .local/runs/<name>/train."),
+    ] = None,
+    steps: Annotated[
+        int | None, typer.Option("--steps", min=1, help="Override the number of steps.")
+    ] = None,
+    seed: Annotated[
+        int | None, typer.Option("--seed", min=0, help="Override the seed of the config.")
+    ] = None,
+) -> None:
+    """Train a replenishment policy through the differentiable simulator.
+
+    Writes the policy file, the training history and a report. Exit code 2:
+    the config cannot be used, PyTorch is missing, or the gradient check
+    failed (training then does not start).
+    """
+    try:
+        from replenishlab.learn import GradientCheckError, load_train_config, write_training
+        from replenishlab.learn import train as run_training
+    except ImportError as error:
+        typer.echo(
+            f"Error: training needs PyTorch ({error}). Install the 'train' extra: "
+            'pip install -e ".[train]"',
+            err=True,
+        )
+        raise typer.Exit(2) from error
+    try:
+        settings = load_train_config(config)
+    except ConfigError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(2) from error
+    changes = {key: value for key, value in (("steps", steps), ("seed", seed)) if value is not None}
+    if changes:
+        settings = settings.model_copy(update=changes)
+    try:
+        result = run_training(settings, progress=typer.echo)
+    except GradientCheckError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(2) from error
+
+    out_dir = out if out is not None else DEFAULT_RUNS_DIR / settings.name / "train"
+    policy_path, report_path, *_ = write_training(result, out_dir)
+    change = result.validation["relative_to_newsvendor"] - 1.0
+    typer.echo(
+        f"Policy {settings.name}: validation cost {result.validation['learned']:.4f}, "
+        f"{change:+.1%} against the analytic newsvendor rule"
+    )
+    typer.echo(f"  trained in {result.seconds:.0f} s on {result.device}")
+    typer.echo(f"  policy: {policy_path}")
+    typer.echo(f"  report: {report_path}")
 
 
 if __name__ == "__main__":

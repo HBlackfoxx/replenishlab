@@ -1,0 +1,28 @@
+# Train one policy for the 32 items of the classic lost-sales test bed.
+#
+#   replenishlab train --config configs/train_lost_sales.yaml
+#
+# Takes about twelve minutes on a laptop processor; no graphics card is needed.
+# Every key except `items` is optional. `steps` and `scenarios_per_item` are set
+# above their defaults (1500 and 64); the other values are the defaults.
+
+name: lost-sales-testbed
+seed: 0
+
+items:
+  suite: lost_sales_testbed   # or known_optimum, fixed_cost; or `family:` / `profiles:`
+
+head: capped                  # capped | safety_factor | min_max | quantity
+gate: auto                    # the "order or not" gate: on where an item has a fixed
+                              # order cost or a minimum order quantity
+steps: 2000
+scenarios_per_item: 128       # rows simulated per item at each step
+learn_days: 30                # days per step whose decisions are learned from
+warmup_days: 30               # discarded when a new set of items starts
+learning_rate: 0.001
+gradient_clip: 1.0
+device: auto                  # auto | cpu | cuda
+precision: float32
+train_projection: true        # false: train on continuous quantities, round at evaluation
+gradient_check: true          # compare gradients with brute force before training
+validate_every: 100
