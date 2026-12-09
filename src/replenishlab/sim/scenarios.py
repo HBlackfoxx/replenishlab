@@ -44,6 +44,18 @@ def _words(text: str, count: int = 2) -> tuple[int, ...]:
     return tuple(int.from_bytes(digest[4 * i : 4 * i + 4], "little") for i in range(count))
 
 
+def child_generator(seed: int, *labels: str | int) -> np.random.Generator:
+    """An independent random generator for one named purpose under a root seed (NFR-01).
+
+    Texts become part of the key through a fixed hash, so the same seed and
+    labels give the same stream on every machine and in every run.
+    """
+    key: list[int] = []
+    for label in labels:
+        key.extend(_words(label) if isinstance(label, str) else (label,))
+    return np.random.default_rng(np.random.SeedSequence(seed, spawn_key=tuple(key)))
+
+
 @dataclass
 class Streams:
     """Pre-sampled inputs of a simulation, one row per item-scenario.
@@ -53,6 +65,12 @@ class Streams:
     for every day whether or not an order is placed. ``initial`` holds three
     uniform numbers per row from which the simulator builds a random initial
     state; it is None when the caller provides the initial state.
+
+    Two optional inputs. ``yield_factor[row, day]`` is the share of an order
+    placed that day which actually arrives (random yield). ``stock_adjustment
+    [row, day]`` is a change of the stock on hand at the start of that day that
+    is neither a receipt nor a sale: scrap, theft, a count correction. Stock
+    never goes below zero.
     """
 
     demand: FloatArray
@@ -63,6 +81,8 @@ class Streams:
     n_scenarios: int
     initial: FloatArray | None = None
     name: str = "custom"
+    yield_factor: FloatArray | None = None
+    stock_adjustment: FloatArray | None = None
     _forecast: tuple[tuple[ItemProfile, ...], Forecast] | None = field(
         default=None, repr=False, compare=False
     )
@@ -78,6 +98,12 @@ class Streams:
             raise ValueError("warmup_days must leave at least one measured day")
         if self.lead_time.size and int(self.lead_time.min()) < 0:
             raise ValueError("lead times cannot be negative")
+        for name, extra in (
+            ("yield_factor", self.yield_factor),
+            ("stock_adjustment", self.stock_adjustment),
+        ):
+            if extra is not None and extra.shape != self.demand.shape:
+                raise ValueError(f"{name} must have the shape of demand, got {extra.shape}")
 
     @property
     def n_days(self) -> int:
@@ -139,6 +165,8 @@ class ScenarioSet:
         demand = np.empty((rows, days))
         lead_time = np.empty((rows, days), dtype=np.int64)
         initial = np.empty((rows, 3))
+        random_yield = any(profile.has_random_yield for profile in profiles)
+        yield_factor = np.ones((rows, days)) if random_yield else None
         row = 0
         for profile in profiles:
             arrival = np.cumsum(np.asarray(profile.lead_time_pmf))
@@ -148,6 +176,12 @@ class ScenarioSet:
                 demand[row] = profile.demand.sample(rng, calendar)
                 draws = np.searchsorted(arrival, rng.random(days), side="right")
                 lead_time[row] = np.minimum(draws, arrival.size - 1)
+                if yield_factor is not None and profile.has_random_yield:
+                    # Drawn last, so adding a yield to an item changes none of its other draws.
+                    shares = np.cumsum(np.asarray(profile.yield_pmf))
+                    picks = np.searchsorted(shares, rng.random(days), side="right")
+                    values = np.asarray(profile.yield_values, dtype=np.float64)
+                    yield_factor[row] = values[np.minimum(picks, values.size - 1)]
                 row += 1
         return Streams(
             demand=demand,
@@ -158,6 +192,7 @@ class ScenarioSet:
             n_scenarios=self.n_scenarios,
             initial=initial,
             name=self.name,
+            yield_factor=yield_factor,
         )
 
 

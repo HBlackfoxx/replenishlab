@@ -42,6 +42,10 @@ class ItemProfile:
     per day. ``shortage_cost`` (p) is per unit lost under lost sales, and per
     unit per day of waiting under backlog. ``fixed_order_cost`` (K) is paid for
     each order placed. ``max_order_qty`` is infinite when there is no maximum.
+
+    ``yield_values`` and ``yield_pmf`` give the distribution of the share of an
+    order that actually arrives (random yield, FR-SIM-09); the default is
+    "always everything".
     """
 
     item_id: str
@@ -57,6 +61,8 @@ class ItemProfile:
     integer_units: bool = True
     review_period_days: int = 1
     location_id: str = DEFAULT_LOCATION
+    yield_values: tuple[float, ...] = (1.0,)
+    yield_pmf: tuple[float, ...] = (1.0,)
 
     def __post_init__(self) -> None:
         pmf = np.asarray(self.lead_time_pmf, dtype=np.float64)
@@ -68,6 +74,18 @@ class ItemProfile:
             raise ValueError(
                 f"{self.item_id}: pack_size and max_order_qty must be positive, "
                 "review_period_days at least 1"
+            )
+        shares = np.asarray(self.yield_pmf, dtype=np.float64)
+        if (
+            len(self.yield_values) != shares.size
+            or shares.size == 0
+            or shares.min() < 0
+            or abs(float(shares.sum()) - 1.0) > 1e-6
+            or min(self.yield_values) < 0
+        ):
+            raise ValueError(
+                f"{self.item_id}: yield_values and yield_pmf must be non-negative shares "
+                "with probabilities summing to one"
             )
 
     @property
@@ -96,6 +114,14 @@ class ItemProfile:
     @property
     def has_constant_lead_time(self) -> bool:
         return int(np.count_nonzero(np.asarray(self.lead_time_pmf))) == 1
+
+    @property
+    def has_random_yield(self) -> bool:
+        return self.yield_values != (1.0,)
+
+    @property
+    def yield_mean(self) -> float:
+        return float(np.asarray(self.yield_values) @ np.asarray(self.yield_pmf))
 
     @property
     def critical_ratio(self) -> float:

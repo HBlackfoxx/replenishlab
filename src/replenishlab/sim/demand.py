@@ -69,6 +69,21 @@ class Seasonality:
 
 FLAT = Seasonality()
 
+ADI_THRESHOLD = 1.32
+CV2_THRESHOLD = 0.49
+DEMAND_CLASSES = ("smooth", "erratic", "intermittent", "lumpy")
+
+
+def demand_class(adi: float, cv2: float) -> str:
+    """The Syntetos-Boylan-Croston class of an item (calibration, section 1.3).
+
+    ``adi`` is the average demand interval: days divided by days with a sale.
+    ``cv2`` is the squared coefficient of variation of the sizes of those sales.
+    """
+    if adi < ADI_THRESHOLD:
+        return "smooth" if cv2 < CV2_THRESHOLD else "erratic"
+    return "intermittent" if cv2 < CV2_THRESHOLD else "lumpy"
+
 
 def draw_counts(rng: np.random.Generator, mean: FloatArray, dispersion: float) -> FloatArray:
     """Negative binomial draws with the given means; Poisson when dispersion is infinite.
@@ -261,3 +276,45 @@ class HurdleDemand:
             return pmf
 
         return _truncate(pmf_of, tail)
+
+
+@dataclass(frozen=True)
+class ScaledDemand:
+    """A count model whose counts are multiples of ``unit`` (items sold by weight or volume).
+
+    Demand is ``unit`` times a draw of ``counts``. This puts a continuous
+    quantity on a fine grid, so the count models and their fitting apply to it.
+    """
+
+    counts: DemandModel
+    unit: float
+
+    def __post_init__(self) -> None:
+        if self.unit <= 0:
+            raise ValueError("unit must be positive")
+
+    @property
+    def seasonality(self) -> Seasonality:
+        return self.counts.seasonality
+
+    @property
+    def base_mean(self) -> float:
+        return self.unit * self.counts.base_mean
+
+    @property
+    def base_variance(self) -> float:
+        return self.unit**2 * self.counts.base_variance
+
+    def mean(self, calendar: Calendar) -> FloatArray:
+        return self.unit * self.counts.mean(calendar)
+
+    def variance(self, calendar: Calendar) -> FloatArray:
+        return self.unit**2 * self.counts.variance(calendar)
+
+    def sample(
+        self, rng: np.random.Generator, calendar: Calendar, n_scenarios: int | None = None
+    ) -> FloatArray:
+        return self.unit * self.counts.sample(rng, calendar, n_scenarios)
+
+    def pmf(self, tail: float = 1e-12) -> FloatArray:
+        raise NotImplementedError("a scaled demand model has no distribution over whole units")

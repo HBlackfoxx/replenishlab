@@ -2,12 +2,15 @@
 
 from replenishlab.sim.constraints import RoundingMode, apply_constraints, violates_constraints
 from replenishlab.sim.demand import (
+    DEMAND_CLASSES,
     FLAT,
     Calendar,
     DemandModel,
     HurdleDemand,
     NegativeBinomialDemand,
+    ScaledDemand,
     Seasonality,
+    demand_class,
 )
 from replenishlab.sim.engine import (
     Controller,
@@ -29,11 +32,13 @@ from replenishlab.sim.scenarios import (
     SET_NAMES,
     ScenarioSet,
     Streams,
+    child_generator,
     default_warmup_days,
     replay_streams,
 )
 
 __all__ = [
+    "DEMAND_CLASSES",
     "FLAT",
     "SET_NAMES",
     "Calendar",
@@ -46,6 +51,7 @@ __all__ = [
     "NegativeBinomialDemand",
     "Observation",
     "RoundingMode",
+    "ScaledDemand",
     "ScenarioSet",
     "Seasonality",
     "SimOptions",
@@ -53,8 +59,10 @@ __all__ = [
     "Streams",
     "Trajectory",
     "apply_constraints",
+    "child_generator",
     "constant_lead_time",
     "default_warmup_days",
+    "demand_class",
     "protection_interval_forecast",
     "replay_streams",
     "safety_factor",
