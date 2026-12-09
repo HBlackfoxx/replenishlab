@@ -9,6 +9,7 @@ from replenishlab.policies.classical import (
     Newsvendor,
     ReorderPointFixedQty,
 )
+from replenishlab.policies.company import CompanyPolicy
 from replenishlab.policies.exact import (
     ExactSolution,
     LostSalesGrid,
@@ -27,6 +28,7 @@ from replenishlab.policies.tuning import TuneSettings, TuningResult, tune, tune_
 __all__ = [
     "BaseStock",
     "CappedBaseStock",
+    "CompanyPolicy",
     "ConstantOrder",
     "ExactSolution",
     "LostSalesGrid",
