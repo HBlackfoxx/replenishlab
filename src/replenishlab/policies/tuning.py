@@ -32,8 +32,10 @@ _GOLDEN = (np.sqrt(5.0) - 1.0) / 2.0
 
 @dataclass(frozen=True)
 class TuneSettings:
-    grid_points: int = 5
-    """Points per axis of the coarse grid of a two-parameter search."""
+    grid_points: int = 9
+    """Points per axis of the coarse grid of a two-parameter search. Five was too
+    coarse: on two items of the lost-sales test bed the grid missed the narrow
+    region where a cap helps and the search settled where the cap never binds."""
     max_iterations: int = 40
     """Golden-section or Nelder-Mead iterations at most."""
     polish_rounds: int = 30
