@@ -11,8 +11,9 @@ stress tests and the report come with milestone M5.
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import Protocol
 
 import numpy as np
 import numpy.typing as npt
@@ -24,11 +25,16 @@ from replenishlab.sim import (
     ItemProfile,
     ScenarioSet,
     SimOptions,
+    SimState,
+    Streams,
     Trajectory,
     simulate,
 )
 
 FloatArray = npt.NDArray[np.float64]
+
+PolicyFactory = Callable[[Sequence[ItemProfile]], Controller]
+"""Builds a policy for the items it is given, in their order."""
 
 
 def paired_bootstrap(
@@ -183,3 +189,66 @@ def evaluate(
     return Evaluation(
         profiles=tuple(profiles), scenario_set=scenarios.name, results=results, item_days=item_days
     )
+
+
+class Replay(Protocol):
+    """A stretch of recorded history ready for the simulator (see ``calibrate.history_replays``)."""
+
+    @property
+    def profiles(self) -> tuple[ItemProfile, ...]: ...
+
+    @property
+    def streams(self) -> Streams: ...
+
+    @property
+    def start(self) -> SimState: ...
+
+    @property
+    def censored(self) -> npt.NDArray[np.bool_]: ...
+
+
+def backtest(
+    policies: Mapping[str, PolicyFactory],
+    replays: Sequence[Replay],
+    *,
+    options: SimOptions | None = None,
+) -> pd.DataFrame:
+    """Run policies against a company's recorded history (FR-EVA-06).
+
+    Every policy faces the recorded demand and lead times of each item, from
+    the recorded starting stock. A policy is given as a function that builds
+    it for a list of items, because items are replayed in groups that share a
+    first day. Returns one row per item and policy: days replayed, days whose
+    demand may have been higher than recorded, cost per day, fill rate,
+    average stock, orders per month and units not served.
+
+    One history is one scenario: the differences between policies carry no
+    confidence interval here. On stockout days the recorded demand is a lower
+    bound; ``history_replays(..., fill_censored=True)`` gives the other bracket.
+    """
+    if not policies:
+        raise ValueError("nothing to evaluate")
+    rows: list[pd.DataFrame] = []
+    for replay in replays:
+        batch = ItemBatch.from_profiles(replay.profiles)
+        for name, build in policies.items():
+            run = simulate(
+                batch, replay.streams, build(replay.profiles), start=replay.start, options=options
+            )
+            rows.append(
+                pd.DataFrame(
+                    {
+                        "item_id": [profile.item_id for profile in replay.profiles],
+                        "location_id": [profile.location_id for profile in replay.profiles],
+                        "policy": name,
+                        "days": run.measured_days,
+                        "censored_days": replay.censored.sum(axis=1),
+                        "cost_per_day": run.cost_per_day,
+                        "fill_rate": run.fill_rate,
+                        "average_stock": run.average_stock,
+                        "orders_per_month": run.orders_per_month,
+                        "unmet": run.unmet,
+                    }
+                )
+            )
+    return pd.concat(rows, ignore_index=True)

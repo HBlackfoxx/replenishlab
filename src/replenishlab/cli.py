@@ -1,4 +1,4 @@
-"""Command line: ``replenishlab validate`` and ``replenishlab synth`` (FR-CLI-01, FR-CLI-02)."""
+"""Command line: ``validate``, ``synth`` and ``calibrate`` (FR-CLI-01 to FR-CLI-03)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,12 @@ from typing import Annotated
 import typer
 
 from replenishlab import __version__
+from replenishlab.calibrate import (
+    CalibrationError,
+    validate_twin,
+    write_calibration,
+)
+from replenishlab.calibrate import calibrate as run_calibration
 from replenishlab.schema import (
     ConfigError,
     DatasetError,
@@ -124,6 +130,49 @@ def synth(
         typer.echo(f"  {name}: {len(frame)} rows")
     typer.echo(f"  written to: {out}")
     typer.echo(f"  truth in:   {out / 'ground_truth'}")
+
+
+@app.command()
+def calibrate(
+    data_dir: Annotated[
+        Path, typer.Argument(help="Folder with the canonical tables (CSV or Parquet).")
+    ],
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out",
+            help="Folder for profiles and report. Default: .local/runs/<dataset>/calibrate.",
+        ),
+    ] = None,
+) -> None:
+    """Fit an item profile per item and check the simulator against the recorded history.
+
+    Writes the item profiles and the calibration report, which includes twin
+    validation. Exit code 0: profiles written and no twin check failed.
+    1: profiles written, but a twin check failed. 2: the data cannot be used.
+    """
+    try:
+        dataset = load_dataset(data_dir)
+        calibration = run_calibration(dataset)
+    except (DatasetError, CalibrationError) as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(2) from error
+
+    twin = validate_twin(calibration, dataset)
+    out_dir = out if out is not None else DEFAULT_RUNS_DIR / dataset.name / "calibrate"
+    markdown_path, json_path, profiles_path = write_calibration(calibration, twin, out_dir)
+
+    classes = ", ".join(f"{count} {name}" for name, count in calibration.class_counts().items())
+    typer.echo(f"Dataset {calibration.dataset_name}: {len(calibration.items)} items calibrated")
+    typer.echo(f"  demand classes: {classes}")
+    typer.echo(f"  {twin.status_line()}")
+    for check in (twin.dynamics, twin.policy):
+        if check is not None and not check.passed:
+            typer.echo(f"  {check.message}")
+    typer.echo(f"  profiles: {profiles_path}")
+    typer.echo(f"  report:   {markdown_path}")
+    typer.echo(f"            {json_path}")
+    raise typer.Exit(1 if twin.status == "failed" else 0)
 
 
 if __name__ == "__main__":
