@@ -1,15 +1,17 @@
 """Generate a synthetic company: canonical tables with known ground truth (FR-ING-07).
 
-The company is simulated day by day with the event order of the simulator
-specification (receive, review and order, demand) and its constraint layer.
-Until the ``sim`` module exists (milestone M2) this module carries its own
-small implementation of both; it is replaced by calls to ``sim`` then.
+Item parameters, demand and lead times are sampled here. The company's
+history is then produced by the simulator (``replenishlab.sim``) running the
+company's own ordering rules, so the generated history and every later
+simulation share one implementation of the dynamics and of the constraint layer.
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -21,6 +23,19 @@ import yaml
 
 from replenishlab.provenance import current_provenance
 from replenishlab.schema.config import CONFIG_FILE_NAME
+from replenishlab.sim import (
+    Calendar,
+    DemandModel,
+    HurdleDemand,
+    ItemBatch,
+    ItemProfile,
+    NegativeBinomialDemand,
+    Observation,
+    Seasonality,
+    SimState,
+    Streams,
+    simulate,
+)
 from replenishlab.synth.config import PolicyType, SynthConfig
 
 FloatArray = npt.NDArray[np.float64]
@@ -46,23 +61,77 @@ class SyntheticCompany:
     dataset_config: dict[str, object]
 
 
-def apply_constraints(
-    raw: FloatArray, pack_size: FloatArray, moq: FloatArray, max_order_qty: FloatArray
-) -> FloatArray:
-    """The constraint layer of the simulator specification, section 4.
+@dataclass
+class _History:
+    """What happened day by day, and every order placed (item, quantity, day, arrival day)."""
 
-    Clip to [0, max], round to the nearest pack, raise to the MOQ when at least
-    half of it was asked for and drop to zero otherwise, then cap again.
-    ``max_order_qty`` is infinite where an item has no maximum. For consistent
-    constraints (MOQ a pack multiple, maximum at least the MOQ and one pack)
-    the result is zero or a pack multiple between the MOQ and the maximum.
+    served: FloatArray
+    end_stock: FloatArray
+    shortfall: FloatArray
+    order_item: IntArray
+    order_qty: FloatArray
+    order_day: IntArray
+    order_arrival: IntArray
+
+
+class _CompanyRules:
+    """The company's stated ordering rules, followed exactly.
+
+    A controller for the simulator: min/max, reorder point with a fixed
+    quantity, or order-up-to, depending on the item.
     """
-    quantity = np.clip(raw, 0.0, max_order_qty)
-    quantity = pack_size * np.floor(quantity / pack_size + 0.5)
-    below_moq = (quantity > 0) & (quantity < moq)
-    quantity = np.where(below_moq, np.where(quantity >= 0.5 * moq, moq, 0.0), quantity)
-    capped = pack_size * np.floor(np.minimum(max_order_qty, quantity) / pack_size)
-    return np.where(quantity > max_order_qty, capped, quantity)
+
+    history_days = 0
+
+    def __init__(
+        self, kind: IntArray, trigger: FloatArray, up_to: FloatArray, fixed_qty: FloatArray
+    ) -> None:
+        self.kind, self.trigger, self.up_to, self.fixed_qty = kind, trigger, up_to, fixed_qty
+
+    def reset(self, batch: ItemBatch) -> None:
+        """Nothing to prepare: one row per item, in item order."""
+
+    def act(self, observation: Observation) -> FloatArray:
+        position = observation.position
+        wanted = np.where(self.kind == _FIXED_QTY, self.fixed_qty, self.up_to - position)
+        return np.nan_to_num(np.where(position <= self.trigger, wanted, 0.0))
+
+
+def _run_history(
+    profiles: Sequence[ItemProfile],
+    demand: FloatArray,
+    lead: IntArray,
+    first_day: dt.date,
+    warmup_days: int,
+    rules: _CompanyRules,
+    opening_stock: FloatArray,
+) -> _History:
+    """Simulate the company from its opening stock, with an empty pipeline."""
+    n = len(profiles)
+    streams = Streams(
+        demand=demand,
+        lead_time=lead,
+        start_date=first_day,
+        warmup_days=warmup_days,
+        n_items=n,
+        n_scenarios=1,
+        name="synthetic history",
+    )
+    start = SimState(on_hand=opening_stock, backlog=np.zeros(n), pipeline=np.zeros((n, 1)))
+    trajectory = simulate(
+        ItemBatch.from_profiles(profiles), streams, rules, start=start, record=True
+    )
+    records = trajectory.records
+    day, item = np.nonzero(records["order"].T)
+    return _History(
+        served=records["sales"],
+        end_stock=records["on_hand"],
+        shortfall=records["unmet"],
+        order_item=item,
+        order_qty=records["order"][item, day],
+        order_day=day,
+        order_arrival=day + lead[item, day],
+    )
 
 
 def lead_time_pmf(mean: float, cv: float) -> FloatArray:
@@ -110,15 +179,6 @@ def _dispersion(mean: float, variance_to_mean: float) -> float:
     return mean / (variance_to_mean - 1.0)
 
 
-def _counts(rng: np.random.Generator, mean: FloatArray, dispersion: float) -> FloatArray:
-    """Negative binomial draws with the given means (Poisson when dispersion is infinite)."""
-    if float(mean.max()) <= 0:
-        return np.zeros(mean.shape)
-    if math.isinf(dispersion):
-        return rng.poisson(mean).astype(np.float64)
-    return rng.negative_binomial(dispersion, dispersion / (dispersion + mean)).astype(np.float64)
-
-
 def _shape(values: FloatArray) -> FloatArray:
     """Centre a pattern on zero and scale its largest absolute value to one."""
     centred = values - values.mean()
@@ -138,8 +198,7 @@ def generate_company(config: SynthConfig) -> SyntheticCompany:
     window = slice(config.warmup_days, total_days)
     first_day = pd.Timestamp(config.start_date) - pd.Timedelta(days=config.warmup_days)
     dates = pd.date_range(first_day, periods=total_days, freq="D", unit="s")
-    weekday = dates.day_of_week.to_numpy()
-    month = dates.month.to_numpy() - 1
+    calendar = Calendar.from_start(first_day.date(), total_days)
 
     params_seed, demand_seed, lead_seed = np.random.SeedSequence(config.seed).spawn(3)
     rng = np.random.default_rng(params_seed)
@@ -183,42 +242,36 @@ def generate_company(config: SynthConfig) -> SyntheticCompany:
     cv2 = np.zeros(n)
     dispersion = np.full(n, np.nan)
     size_dispersion = np.full(n, np.nan)
+    models: list[DemandModel] = []
     for index, child in enumerate(demand_seed.spawn(n)):
         item_rng = np.random.default_rng(child)
-        season = weekday_factor[index, weekday] * month_factor[index, month]
+        seasonality = Seasonality(
+            tuple(float(f) for f in weekday_factor[index]),
+            tuple(float(f) for f in month_factor[index]),
+        )
+        model: DemandModel
         if slow[index]:
-            extra_mean = size_mean[index] - 1.0
-            k = _dispersion(extra_mean, size_variance_to_mean[index])
-            size_variance = extra_mean if math.isinf(k) else extra_mean + extra_mean**2 / k
-            size_second_moment = size_variance + size_mean[index] ** 2
-            probability = np.minimum(1.0, occurrence[index] * season)
-            occurs = item_rng.random(total_days) < probability
-            sizes = 1.0 + _counts(item_rng, np.full(total_days, extra_mean), k)
-            demand[index] = occurs * sizes
-            mean_by_day[index] = probability * size_mean[index]
-            variance_by_day[index] = probability * size_second_moment - mean_by_day[index] ** 2
-            base_mean[index] = occurrence[index] * size_mean[index]
-            base_std[index] = math.sqrt(
-                occurrence[index] * size_second_moment - base_mean[index] ** 2
-            )
+            k = _dispersion(size_mean[index] - 1.0, size_variance_to_mean[index])
+            hurdle = HurdleDemand(float(occurrence[index]), float(size_mean[index]), k, seasonality)
             adi[index] = 1.0 / occurrence[index]
-            cv2[index] = size_variance / size_mean[index] ** 2
+            cv2[index] = hurdle.size_variance / size_mean[index] ** 2
             size_dispersion[index] = k
+            model = hurdle
         else:
             k = _dispersion(level[index], variance_to_mean[index])
-            daily_mean = level[index] * season
-            demand[index] = _counts(item_rng, daily_mean, k)
-            mean_by_day[index] = daily_mean
-            variance_by_day[index] = daily_mean if math.isinf(k) else daily_mean + daily_mean**2 / k
-            base_mean[index] = level[index]
-            base_variance = level[index] if math.isinf(k) else level[index] + level[index] ** 2 / k
-            base_std[index] = math.sqrt(base_variance)
+            model = NegativeBinomialDemand(float(level[index]), k, seasonality)
             zero = math.exp(-level[index]) if math.isinf(k) else (k / (k + level[index])) ** k
             adi[index] = 1.0 / (1.0 - zero)
             positive_mean = level[index] / (1.0 - zero)
-            positive_second = (base_variance + level[index] ** 2) / (1.0 - zero)
+            positive_second = (model.base_variance + level[index] ** 2) / (1.0 - zero)
             cv2[index] = positive_second / positive_mean**2 - 1.0
             dispersion[index] = k
+        demand[index] = model.sample(item_rng, calendar)
+        mean_by_day[index] = model.mean(calendar)
+        variance_by_day[index] = model.variance(calendar)
+        base_mean[index] = model.base_mean
+        base_std[index] = math.sqrt(model.base_variance)
+        models.append(model)
 
     # --- Lead times ------------------------------------------------------------------
     lead_cfg = config.lead_time
@@ -230,10 +283,12 @@ def generate_company(config: SynthConfig) -> SyntheticCompany:
     lead_mean = np.zeros(n)
     lead_std = np.zeros(n)
     pmf_rows: list[tuple[str, int, float]] = []
+    lead_pmfs: list[tuple[float, ...]] = []
     for index, child in enumerate(lead_seed.spawn(n)):
         mean, cv = float(lead_mean_parameter[index]), float(lead_cv_parameter[index])
         lead[index] = _sample_lead_times(np.random.default_rng(child), mean, cv, total_days)
         pmf = lead_time_pmf(mean, cv)
+        lead_pmfs.append(tuple(float(p) for p in pmf))
         days = np.arange(1, len(pmf) + 1)
         lead_mean[index] = float(pmf @ days)
         lead_std[index] = math.sqrt(max(float(pmf @ days**2) - lead_mean[index] ** 2, 0.0))
@@ -293,46 +348,34 @@ def generate_company(config: SynthConfig) -> SyntheticCompany:
 
     # --- History: receive, review and order, demand ----------------------------------
     backlog_mode = config.shortage_mode == "backlog"
-    on_hand = np.where(kind == _FIXED_QTY, target + np.nan_to_num(fixed_qty), np.nan_to_num(up_to))
-    backlog = np.zeros(n)
-    pipeline = np.zeros((n, int(lead.max())))  # slot k arrives k + 1 days from now
-    served = np.zeros((n, total_days))
-    end_stock = np.zeros((n, total_days))
-    shortfall = np.zeros((n, total_days))
-    order_item: list[IntArray] = []
-    order_qty: list[FloatArray] = []
-    order_day: list[IntArray] = []
-    order_arrival: list[IntArray] = []
-    trigger = np.nan_to_num(reorder_point, nan=np.inf)
-    for day in range(total_days):
-        on_hand += pipeline[:, 0]
-        pipeline[:, :-1] = pipeline[:, 1:]
-        pipeline[:, -1] = 0.0
-        if backlog_mode:
-            cleared = np.minimum(on_hand, backlog)
-            on_hand -= cleared
-            backlog -= cleared
-
-        position = on_hand + pipeline.sum(axis=1) - backlog
-        wanted = np.where(kind == _FIXED_QTY, fixed_qty, up_to - position)
-        raw = np.where((day % review == 0) & (position <= trigger), wanted, 0.0)
-        quantity = apply_constraints(np.nan_to_num(raw), pack_size, moq, cap)
-        ordering = np.nonzero(quantity > 0)[0]
-        if ordering.size:
-            wait = lead[ordering, day]
-            pipeline[ordering, wait - 1] += quantity[ordering]
-            order_item.append(ordering)
-            order_qty.append(quantity[ordering])
-            order_day.append(np.full(ordering.size, day, dtype=np.int64))
-            order_arrival.append(day + wait)
-
-        sold = np.minimum(on_hand, demand[:, day])
-        on_hand -= sold
-        if backlog_mode:
-            backlog += demand[:, day] - sold
-        served[:, day] = sold
-        shortfall[:, day] = demand[:, day] - sold
-        end_stock[:, day] = on_hand
+    profiles = [
+        ItemProfile(
+            item_id=str(item_ids[index]),
+            demand=models[index],
+            lead_time_pmf=(0.0, *lead_pmfs[index]),
+            holding_cost=float(unit_cost[index]) * config.holding_rate_per_year / 365.0,
+            shortage_cost=max(float(unit_price[index] - unit_cost[index]), 0.0),
+            shortage_mode=config.shortage_mode,
+            pack_size=float(pack_size[index]),
+            moq=float(moq[index]),
+            max_order_qty=float(cap[index]),
+            review_period_days=int(review[index]),
+        )
+        for index in range(n)
+    ]
+    company_rules = _CompanyRules(
+        kind=kind,
+        trigger=np.nan_to_num(reorder_point, nan=np.inf),
+        up_to=up_to,
+        fixed_qty=fixed_qty,
+    )
+    opening_stock = np.where(
+        kind == _FIXED_QTY, target + np.nan_to_num(fixed_qty), np.nan_to_num(up_to)
+    )
+    history = _run_history(
+        profiles, demand, lead, first_day.date(), config.warmup_days, company_rules, opening_stock
+    )
+    served, end_stock, shortfall = history.served, history.end_stock, history.shortfall
 
     # --- Canonical tables ------------------------------------------------------------
     window_dates = dates[window]
@@ -371,16 +414,8 @@ def generate_company(config: SynthConfig) -> SyntheticCompany:
         demand_table["stockout_flag"] = out_of_stock[item_index, day_index]
     tables["demand"] = demand_table
 
-    if order_item:
-        placed_item = np.concatenate(order_item)
-        placed_qty = np.concatenate(order_qty)
-        placed_day = np.concatenate(order_day)
-        arrival = np.concatenate(order_arrival)
-    else:
-        placed_item = np.zeros(0, dtype=np.int64)
-        placed_qty = np.zeros(0)
-        placed_day = np.zeros(0, dtype=np.int64)
-        arrival = np.zeros(0, dtype=np.int64)
+    placed_item, placed_qty = history.order_item, history.order_qty
+    placed_day, arrival = history.order_day, history.order_arrival
     exported = arrival >= config.warmup_days
     placed_item, placed_qty = placed_item[exported], placed_qty[exported]
     placed_day, arrival = placed_day[exported], arrival[exported]
@@ -423,10 +458,7 @@ def generate_company(config: SynthConfig) -> SyntheticCompany:
     true_demand = demand[:, window]
     total_demand = true_demand.sum(axis=1)
     orders_in_window = np.bincount(
-        np.concatenate(order_item)[np.concatenate(order_day) >= config.warmup_days]
-        if order_item
-        else np.zeros(0, dtype=np.int64),
-        minlength=n,
+        history.order_item[history.order_day >= config.warmup_days], minlength=n
     )
     truth: dict[str, pd.DataFrame] = {}
     truth["items_truth"] = pd.DataFrame(

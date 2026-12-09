@@ -11,10 +11,10 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from replenishlab.schema import ConfigError, Verdict, load_dataset
+from replenishlab.sim import apply_constraints
 from replenishlab.synth import (
     SynthConfig,
     SyntheticCompany,
-    apply_constraints,
     generate_company,
     lead_time_pmf,
     load_synth_config,
