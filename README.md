@@ -1,9 +1,11 @@
 # ReplenishLab
 
 > Working name. Status: **early development**. Data loading and validation, the
-> synthetic company generator, calibration from company data, the simulator
-> and the classical policies work. Learned policies, the full evaluation
-> report and the ERP add-on do not exist yet.
+> synthetic company generator, calibration from company data, the simulator,
+> the classical policies and the training of learned policies work. Learned
+> policies reach the known optimum on small reference problems; a single
+> policy for a whole company's catalogue is not there yet. The full
+> evaluation report and the ERP add-on do not exist yet.
 
 ReplenishLab is an open-source framework that turns a company's ordinary ERP
 exports into a calibrated inventory simulator, trains reinforcement learning
@@ -28,6 +30,7 @@ ERP exports ──► canonical tables ──► calibrated simulator ──► 
 | `replenishlab synth` | Generates a synthetic company: the tables a real company would export, plus the true parameters behind them |
 | `replenishlab validate` | Checks a folder of tables and writes a data-quality report (Markdown and JSON) |
 | `replenishlab calibrate` | Fits demand, lead times and costs per item, writes the item profiles the simulator runs on, and checks the simulator against the recorded history |
+| `replenishlab train` | Trains a replenishment policy through the differentiable simulator and writes it with its training record (needs the `train` extra) |
 
 From Python, the library also provides:
 
@@ -36,12 +39,16 @@ From Python, the library also provides:
 | `replenishlab.sim` | A fast inventory simulator: lost sales or backlog, random lead times, and a constraint layer that makes every order feasible (pack size, minimum and maximum order) whatever a policy proposes |
 | `replenishlab.policies` | Classical rules (base-stock, min/max, reorder point with fixed quantity, capped base-stock, constant order, newsvendor), Odoo 20's own reordering rule and purchase suggestion, the company's own stated rule, tuning of their parameters by simulation, and the exact optimal policy for small items |
 | `replenishlab.calibrate` | Item profiles from a dataset, twin validation, and history replay: any policy run against the demand and lead times that were recorded, or against scenarios resampled from them |
-| `replenishlab.evaluate` | Policies compared on identical random scenarios, with a confidence interval on the difference; and a backtest of policies on a company's recorded history |
+| `replenishlab.evaluate` | Policies compared on identical random scenarios, with a confidence interval on the difference; a backtest of policies on a company's recorded history; reference suites with known optimal costs |
+| `replenishlab.learn` | Learned policies: a network that sets the safety factor and order cap of a classical rule from the item's parameters and state, trained by gradient descent through a PyTorch copy of the simulator; saved policies; TD3 and PPO agents for comparison |
+| `replenishlab.envs` | Gymnasium environments on the simulator |
 
 `examples/compare_policies.py` tunes two rules on one item, compares them on
 scenarios neither has seen, and prints the exact optimum beside them.
 `examples/calibrate_and_replay.py` calibrates a generated company and runs
 its own rule and a tuned one against its recorded history.
+`examples/train_and_compare.py` trains a policy for the lost-sales test bed
+and compares it with tuned classical rules and the exact optimum.
 
 The simulator and the exact solver are checked against each other and against
 the literature: on the 32 instances of the classic lost-sales test bed
@@ -65,6 +72,51 @@ and the calibration report to `.local/runs/synthetic-company/calibrate/`.
 
 To change the company, copy `configs/synth_small.yaml`, edit it and pass it
 with `--config`. The same config and seed always give the same files.
+
+## Learned policies
+
+```
+pip install -e ".[train]"
+replenishlab train --config configs/train_lost_sales.yaml
+```
+
+A learned policy here is not a network that outputs an order. The network
+outputs two numbers of a classical rule, a **safety factor** (how much stock
+above expected demand) and an **order cap** (the most to order at once), and
+the rule and a constraint layer turn them into a feasible order. An untrained
+network is the textbook newsvendor rule; training moves away from it only
+where that lowers cost.
+
+Training does not use trial and error. The simulator is written a second
+time in PyTorch, the two versions are tested to give identical results, and
+the cost of a simulated stretch of days is differentiated with respect to
+the network's weights. Before every run the gradients are compared with brute
+force on a small item, and training refuses to start if they disagree.
+
+What it reaches, measured on scenarios the training never saw, against exact
+optimal costs:
+
+| Problem | Learned policy | Classical reference |
+|---|---|---|
+| Classic lost-sales test bed, 32 items | 0.3% above the optimum on average, 1.2% at worst, after 11 minutes on a laptop processor | Capped base-stock tuned per item: 0.7% on average. Best order-up-to level: 4% |
+| Same items with unmet demand waiting, 18 items | 0.2% above the optimum on average | The order-up-to rule is optimal there |
+| Items with a fixed cost per order, 16 items | 1.2% above the optimum on average | Min/max rule tuned per item: 0.3%. **The classical rule wins** |
+
+What it does not reach yet:
+
+- **One policy for any item.** A policy trained for ten minutes on a wide
+  random family of items beats a tuned classical rule on about half of new
+  items and is several times worse on a few. It is not usable. Policies
+  trained for a known list of items are.
+- **Trial-and-error methods.** PPO stays 3% to 4% above the optimum on the
+  lost-sales test bed with the same budget, and TD3 does no better than the
+  textbook rule. They are included as an independent check, not as an
+  alternative.
+
+A trained policy is saved with the config, seed and code version that
+produced it, and is refused without them. `replenishlab calibrate FOLDER
+--policy FILE` reports which of a company's items lie inside what a policy
+was trained on; the others should keep a classical rule.
 
 ## Calibration and the twin
 
@@ -154,7 +206,7 @@ files are never modified.
 ## Development
 
 ```
-pip install -e ".[dev]"
+pip install -e ".[dev,train]"
 python scripts/check.py
 ```
 
@@ -162,7 +214,9 @@ The check script runs the formatter, the linter, the type checker and the
 tests. `--fix` lets the formatter rewrite files first; `--all-pythons` also
 runs the tests on Python 3.12, 3.13 and 3.14 (needs [uv](https://docs.astral.sh/uv/));
 `--slow` adds the eight largest benchmark instances, which take about ten
-minutes.
+minutes. Without the `train` extra the tests of the learned policies are
+skipped. On Windows, `pip` installs a PyTorch build for the processor only;
+to train on a graphics card, install a CUDA build from the PyTorch index.
 
 ## Local workspace
 
