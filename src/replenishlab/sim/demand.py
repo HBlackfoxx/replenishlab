@@ -1,0 +1,263 @@
+"""Demand models and the calendar they are evaluated on (calibration, section 1.5).
+
+Two families. A **negative binomial** model for items that sell most days: a
+count distribution whose variance may exceed its mean (Poisson when it does
+not). A **hurdle** model for items that sell on some days only: first whether
+a sale occurs at all, then how large it is. Both have a daily mean that
+follows weekday and month factors averaging one.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Protocol
+
+import numpy as np
+import numpy.typing as npt
+from scipy import stats
+
+FloatArray = npt.NDArray[np.float64]
+IntArray = npt.NDArray[np.int64]
+
+
+@dataclass(frozen=True)
+class Calendar:
+    """Weekday (0 = Monday) and month (0 = January) of consecutive days."""
+
+    start: dt.date
+    weekday: IntArray
+    month: IntArray
+
+    @classmethod
+    def from_start(cls, start: dt.date, days: int) -> Calendar:
+        first = np.datetime64(start, "D")
+        dates = first + np.arange(days)
+        # 1970-01-01, day zero of the calendar, was a Thursday.
+        weekday = (dates.astype(np.int64) + 3) % 7
+        month = dates.astype("datetime64[M]").astype(np.int64) % 12
+        return cls(start=start, weekday=weekday, month=month)
+
+    def __len__(self) -> int:
+        return len(self.weekday)
+
+
+@dataclass(frozen=True)
+class Seasonality:
+    """Multiplicative weekday and month factors, each averaging one."""
+
+    weekday: tuple[float, ...] = (1.0,) * 7
+    month: tuple[float, ...] = (1.0,) * 12
+
+    def __post_init__(self) -> None:
+        if len(self.weekday) != 7 or len(self.month) != 12:
+            raise ValueError("seasonality needs 7 weekday factors and 12 month factors")
+        if min(self.weekday) < 0 or min(self.month) < 0:
+            raise ValueError("seasonal factors cannot be negative")
+
+    @property
+    def is_flat(self) -> bool:
+        return all(factor == 1.0 for factor in (*self.weekday, *self.month))
+
+    def factors(self, calendar: Calendar) -> FloatArray:
+        weekday = np.asarray(self.weekday, dtype=np.float64)
+        month = np.asarray(self.month, dtype=np.float64)
+        return weekday[calendar.weekday] * month[calendar.month]
+
+
+FLAT = Seasonality()
+
+
+def draw_counts(rng: np.random.Generator, mean: FloatArray, dispersion: float) -> FloatArray:
+    """Negative binomial draws with the given means; Poisson when dispersion is infinite.
+
+    ``dispersion`` is the parameter k in variance = mean + mean²/k.
+    """
+    if float(mean.max()) <= 0:
+        return np.zeros(mean.shape)
+    if math.isinf(dispersion):
+        return rng.poisson(mean).astype(np.float64)
+    return rng.negative_binomial(dispersion, dispersion / (dispersion + mean)).astype(np.float64)
+
+
+def count_pmf(mean: float, dispersion: float, size: int) -> FloatArray:
+    """P(X = 0 .. size - 1) for a negative binomial (or Poisson) count."""
+    values = np.arange(size)
+    if mean <= 0:
+        point = np.zeros(size)
+        point[0] = 1.0
+        return point
+    if math.isinf(dispersion):
+        return np.asarray(stats.poisson.pmf(values, mean), dtype=np.float64)
+    return np.asarray(
+        stats.nbinom.pmf(values, dispersion, dispersion / (dispersion + mean)), dtype=np.float64
+    )
+
+
+class DemandModel(Protocol):
+    """What the simulator and the policies need from a demand model."""
+
+    @property
+    def seasonality(self) -> Seasonality: ...
+
+    @property
+    def base_mean(self) -> float:
+        """Mean daily demand with all seasonal factors at one."""
+        ...
+
+    @property
+    def base_variance(self) -> float: ...
+
+    def mean(self, calendar: Calendar) -> FloatArray:
+        """Mean demand of each day."""
+        ...
+
+    def variance(self, calendar: Calendar) -> FloatArray:
+        """Variance of the demand of each day."""
+        ...
+
+    def sample(
+        self, rng: np.random.Generator, calendar: Calendar, n_scenarios: int | None = None
+    ) -> FloatArray:
+        """Demand per day; with ``n_scenarios`` the result has one row per scenario."""
+        ...
+
+    def pmf(self, tail: float = 1e-12) -> FloatArray:
+        """P(demand = 0, 1, 2, ...) of a day at the base level.
+
+        Cut where the remaining probability falls below ``tail``; what is left
+        is added to the last value so the result sums to one.
+        """
+        ...
+
+
+def _truncate(pmf_of: Callable[[int], FloatArray], tail: float) -> FloatArray:
+    """Grow the support until the missing probability is below ``tail``."""
+    size = 16
+    while True:
+        pmf = pmf_of(size)
+        missing = 1.0 - float(pmf.sum())
+        if missing <= tail or size >= 1 << 20:
+            keep = int(np.searchsorted(np.cumsum(pmf), 1.0 - tail)) + 1
+            pmf = pmf[: max(keep, 1)].copy()
+            pmf[-1] += 1.0 - float(pmf.sum())
+            return pmf
+        size *= 2
+
+
+@dataclass(frozen=True)
+class NegativeBinomialDemand:
+    """Daily demand is negative binomial around ``level`` times the seasonal factors.
+
+    ``dispersion`` is k in variance = mean + mean²/k; infinite means Poisson.
+    A dispersion of 1 is the geometric distribution.
+    """
+
+    level: float
+    dispersion: float = math.inf
+    seasonality: Seasonality = FLAT
+
+    def __post_init__(self) -> None:
+        if self.level < 0 or self.dispersion <= 0:
+            raise ValueError("level cannot be negative and dispersion must be positive")
+
+    @property
+    def base_mean(self) -> float:
+        return self.level
+
+    @property
+    def base_variance(self) -> float:
+        if math.isinf(self.dispersion):
+            return self.level
+        return self.level + self.level**2 / self.dispersion
+
+    def mean(self, calendar: Calendar) -> FloatArray:
+        return self.level * self.seasonality.factors(calendar)
+
+    def variance(self, calendar: Calendar) -> FloatArray:
+        mean = self.mean(calendar)
+        return mean if math.isinf(self.dispersion) else mean + mean**2 / self.dispersion
+
+    def sample(
+        self, rng: np.random.Generator, calendar: Calendar, n_scenarios: int | None = None
+    ) -> FloatArray:
+        mean = self.mean(calendar)
+        if n_scenarios is not None:
+            mean = np.broadcast_to(mean, (n_scenarios, len(calendar)))
+        return draw_counts(rng, mean, self.dispersion)
+
+    def pmf(self, tail: float = 1e-12) -> FloatArray:
+        return _truncate(lambda size: count_pmf(self.level, self.dispersion, size), tail)
+
+
+@dataclass(frozen=True)
+class HurdleDemand:
+    """Demand occurs with a probability; when it does, its size is one plus a count.
+
+    ``occurrence`` is the probability of a sale on a day at the base level (the
+    inverse of the average demand interval); it follows the seasonal factors and
+    is capped at one. ``size_mean`` is the mean size of a sale, at least one;
+    ``size_dispersion`` is the k of the negative binomial part of the size.
+    """
+
+    occurrence: float
+    size_mean: float
+    size_dispersion: float = math.inf
+    seasonality: Seasonality = FLAT
+
+    def __post_init__(self) -> None:
+        if not 0 <= self.occurrence <= 1:
+            raise ValueError("occurrence is a probability")
+        if self.size_mean < 1 or self.size_dispersion <= 0:
+            raise ValueError("size_mean is at least one and size_dispersion is positive")
+
+    @property
+    def size_variance(self) -> float:
+        extra = self.size_mean - 1.0
+        if math.isinf(self.size_dispersion):
+            return extra
+        return extra + extra**2 / self.size_dispersion
+
+    @property
+    def base_mean(self) -> float:
+        return self.occurrence * self.size_mean
+
+    @property
+    def base_variance(self) -> float:
+        second_moment = self.size_variance + self.size_mean**2
+        return self.occurrence * second_moment - self.base_mean**2
+
+    def probability(self, calendar: Calendar) -> FloatArray:
+        return np.minimum(1.0, self.occurrence * self.seasonality.factors(calendar))
+
+    def mean(self, calendar: Calendar) -> FloatArray:
+        return self.probability(calendar) * self.size_mean
+
+    def variance(self, calendar: Calendar) -> FloatArray:
+        probability = self.probability(calendar)
+        second_moment = self.size_variance + self.size_mean**2
+        return probability * second_moment - (probability * self.size_mean) ** 2
+
+    def sample(
+        self, rng: np.random.Generator, calendar: Calendar, n_scenarios: int | None = None
+    ) -> FloatArray:
+        shape: tuple[int, ...] = (len(calendar),)
+        probability = self.probability(calendar)
+        if n_scenarios is not None:
+            shape = (n_scenarios, len(calendar))
+        occurs = rng.random(shape) < probability
+        sizes = 1.0 + draw_counts(rng, np.full(shape, self.size_mean - 1.0), self.size_dispersion)
+        return occurs * sizes
+
+    def pmf(self, tail: float = 1e-12) -> FloatArray:
+        def pmf_of(size: int) -> FloatArray:
+            pmf = np.zeros(size)
+            pmf[0] = 1.0 - self.occurrence
+            pmf[1:] = self.occurrence * count_pmf(
+                self.size_mean - 1.0, self.size_dispersion, size - 1
+            )
+            return pmf
+
+        return _truncate(pmf_of, tail)

@@ -14,6 +14,7 @@ dependencies = [
     "pyarrow>=22",
     "pydantic>=2.10",
     "pyyaml>=6.0",
+    "scipy>=1.18",
     "typer>=0.15",
 ]
 
@@ -24,6 +25,7 @@ dev = [
     "pandas-stubs>=3.0",
     "pytest>=9.0",
     "ruff>=0.14",
+    "scipy-stubs>=1.16",
     "types-pyyaml>=6.0",
 ]
 
@@ -35,7 +37,8 @@ packages = ["src/replenishlab"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-q --strict-markers"
+addopts = "-q --strict-markers -m \"not slow\""
+markers = ["slow: the large instances of the lost-sales test bed (minutes); run with -m slow"]
 filterwarnings = ["error"]
 
 [tool.ruff]
@@ -48,6 +51,9 @@ select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "PIE", "RET", "PTH", "NPY"
 ignore = [
     "PD010",  # pivot and unstack are the right tools when there is nothing to aggregate
 ]
+
+# The specifications write the standard deviation as sigma; so do the docstrings.
+allowed-confusables = ["σ"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["B011"]
