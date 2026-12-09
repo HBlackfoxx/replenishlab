@@ -1,11 +1,14 @@
 # ReplenishLab
 
-> Working name. Status: **early development**. Data loading and validation, the
-> synthetic company generator, calibration from company data, the simulator,
-> the classical policies and the training of learned policies work. Learned
-> policies reach the known optimum on small reference problems; a single
-> policy for a whole company's catalogue is not there yet. The full
-> evaluation report and the ERP add-on do not exist yet.
+> Working name. Status: **early development**. The path from tables to the
+> evaluation report works: data loading and validation, the synthetic company
+> generator, calibration, the simulator, classical and learned policies, and
+> a one-command backtest that writes the full report. Learned policies reach
+> the known optimum on small reference problems; a single policy for a whole
+> company's catalogue is not there yet. Calibration and the backtest have
+> been checked on synthetic companies and run on one public sales file,
+> where the simulator turned out optimistic (see "Public data"); never on a
+> real company's full export. The ERP add-on does not exist yet.
 
 ReplenishLab is an open-source framework that turns a company's ordinary ERP
 exports into a calibrated inventory simulator, trains reinforcement learning
@@ -31,15 +34,19 @@ ERP exports ──► canonical tables ──► calibrated simulator ──► 
 | `replenishlab validate` | Checks a folder of tables and writes a data-quality report (Markdown and JSON) |
 | `replenishlab calibrate` | Fits demand, lead times and costs per item, writes the item profiles the simulator runs on, and checks the simulator against the recorded history |
 | `replenishlab train` | Trains a replenishment policy through the differentiable simulator and writes it with its training record (needs the `train` extra) |
+| `replenishlab evaluate` | Tunes classical policies, runs every policy, classical or trained, on the same unseen scenarios, and writes the evaluation report |
+| `replenishlab backtest` | Does all of it on a data folder in one command: validate, calibrate, check the twin, evaluate, replay the recorded history |
+| `replenishlab convert` | Converts a public dataset you have obtained (UCI Online Retail) into the tables |
 
 From Python, the library also provides:
 
 | Part | What it does |
 |---|---|
 | `replenishlab.sim` | A fast inventory simulator: lost sales or backlog, random lead times, and a constraint layer that makes every order feasible (pack size, minimum and maximum order) whatever a policy proposes |
-| `replenishlab.policies` | Classical rules (base-stock, min/max, reorder point with fixed quantity, capped base-stock, constant order, newsvendor), Odoo 20's own reordering rule and purchase suggestion, the company's own stated rule, tuning of their parameters by simulation, and the exact optimal policy for small items |
+| `replenishlab.policies` | Classical rules (base-stock, min/max, reorder point with fixed quantity, capped base-stock, constant order, newsvendor), Odoo 20's own reordering rule and purchase suggestion, the company's own stated rule, tuning of their parameters by simulation, the exact optimal policy for small items, and a plain sentence explaining any recommendation |
 | `replenishlab.calibrate` | Item profiles from a dataset, twin validation, and history replay: any policy run against the demand and lead times that were recorded, or against scenarios resampled from them |
-| `replenishlab.evaluate` | Policies compared on identical random scenarios, with a confidence interval on the difference; a backtest of policies on a company's recorded history; reference suites with known optimal costs |
+| `replenishlab.evaluate` | Policies compared on identical random scenarios, with a confidence interval on every figure and every difference; results over several training runs; a stress suite; a lower bound on cost; a backtest on a company's recorded history; reference suites with known optimal costs; the report |
+| `replenishlab.adapters` | Converters from public datasets to the tables. They read files you supply and download nothing |
 | `replenishlab.learn` | Learned policies: a network that sets the safety factor and order cap of a classical rule from the item's parameters and state, trained by gradient descent through a PyTorch copy of the simulator; saved policies; TD3 and PPO agents for comparison |
 | `replenishlab.envs` | Gymnasium environments on the simulator |
 
@@ -62,16 +69,75 @@ Python 3.12 or newer.
 pip install -e .
 replenishlab synth --out .local/data/demo
 replenishlab validate .local/data/demo
-replenishlab calibrate .local/data/demo
+replenishlab backtest .local/data/demo
 ```
 
 The first command writes a company of 200 items with two years of daily
-history. The second prints a summary and writes the data-quality report to
-`.local/runs/synthetic-company/validate/`. The third writes the item profiles
-and the calibration report to `.local/runs/synthetic-company/calibrate/`.
+history. The second checks the tables, fits the simulator, compares ordering
+policies on it and writes everything to `.local/runs/synthetic-company/backtest/`:
+the data-quality report, the item profiles, the calibration report and
+`evaluation_report.md`. It takes about three minutes.
 
-To change the company, copy `configs/synth_small.yaml`, edit it and pass it
-with `--config`. The same config and seed always give the same files.
+`replenishlab validate` and `replenishlab calibrate` run the first two steps
+on their own. To change the company, copy `configs/synth_small.yaml`, edit it
+and pass it with `--config`. The same config and seed always give the same
+files.
+
+## The evaluation report
+
+The report answers one question: on these items, which ordering policy costs
+least, and how sure is that? Classical policies are first tuned on one set of
+simulated years. Every policy is then run on another set, the same for all,
+that none of them was tuned or trained on. The report has ten sections,
+always the same ones, whatever the result:
+
+| Section | What it holds |
+|---|---|
+| 1. Header | Items, seed, code version: what is needed to produce the same numbers again |
+| 2. Data quality and twin validation | Whether the data and the simulator earned trust |
+| 3. Headline | Per policy: cost per day with a 95% confidence interval, **fill rate** (share of demanded units served from stock), **cycle service level** (share of review cycles without a shortage), days of stock, orders per month. Then the same policies replayed on the recorded history |
+| 4. By demand class | The same for smooth, erratic, intermittent and lumpy items |
+| 5. Win/tie/loss | Item by item, the reference policy against each other one |
+| 6. Where classical wins | The items and conditions where the best classical rule beats the learned policy, and by how much |
+| 7. Stress | Each policy when demand jumps or drops by half, its variance doubles, lead times double, a supplier stops for two weeks, or the fitted demand is 30% off |
+| 8. Sensitivity to costs | Which policy is cheapest when holding and shortage costs are halved or doubled |
+| 9. Budgets | Simulated days and wall time spent on tuning, on training and on the evaluation |
+| 10. Limits | What the result rests on: assumptions, estimated demand on stockout days, an unvalidated simulator, assumed lead times |
+
+A policy is said to **beat** another only when the confidence interval of
+their cost difference excludes zero; otherwise the two are called
+**indistinguishable**. The reference policy of the comparisons is the learned
+one when there is one, otherwise the company's stated rule, otherwise the
+textbook newsvendor rule. No figure in the report is a saving in the real
+world: that needs a live comparison.
+
+`backtest` takes `--policy FILE` (repeat it for several training runs) to
+include trained policies; items outside what a policy was trained on keep a
+tuned classical rule, and the report says how many. `--seed`, `--scenarios`,
+`--horizon-days` and `--no-stress` change the size of the study.
+
+| Exit code of `backtest` | Meaning |
+|---|---|
+| 0 | Reports written; no twin check failed |
+| 1 | Reports written, but a twin check failed: read the figures as indicative only |
+| 2 | The data or a policy file cannot be used |
+
+`replenishlab evaluate --config configs/evaluate_lost_sales.yaml` writes the
+same report for a reference suite or for a profiles file, without going
+through a data folder.
+
+Two things the report made visible on the generated demo company, as examples
+of what to look for:
+
+- **The recorded history flatters the rule that produced it.** Replayed on
+  recorded sales, the company's own rule costs 587 a day and looks cheaper
+  than every tuned rule (about 625). But a sale the company lost is not in
+  its sales data. Once each stockout day is given the demand the fitted model
+  expects, the same rule costs 1,585 and the tuned rules about 630. The
+  report prints both figures; the truth lies between them.
+- **Tuning does not always help.** On the 38 lumpy items (rare sales of
+  varying size) the untuned textbook rule is cheaper than every tuned
+  classical rule, with the interval of the difference excluding zero.
 
 ## Learned policies
 
@@ -98,7 +164,7 @@ optimal costs:
 
 | Problem | Learned policy | Classical reference |
 |---|---|---|
-| Classic lost-sales test bed, 32 items | 0.3% above the optimum on average, 1.2% at worst, after 11 minutes on a laptop processor | Capped base-stock tuned per item: 0.7% on average. Best order-up-to level: 4% |
+| Classic lost-sales test bed, 32 items | 0.3% above the optimum on average, 1.2% at worst, after 11 minutes on a laptop processor. Five training runs with different seeds all land between 0.30% and 0.35% | Capped base-stock tuned per item: 0.7% on average. Best order-up-to level: 4% |
 | Same items with unmet demand waiting, 18 items | 0.2% above the optimum on average | The order-up-to rule is optimal there |
 | Items with a fixed cost per order, 16 items | 1.2% above the optimum on average | Min/max rule tuned per item: 0.3%. **The classical rule wins** |
 
@@ -108,10 +174,21 @@ What it does not reach yet:
   random family of items beats a tuned classical rule on about half of new
   items and is several times worse on a few. It is not usable. Policies
   trained for a known list of items are.
+- **Demand that shifts.** The policies are trained on demand whose level
+  does not change. When demand rises by half midway through the test, the
+  learned policy costs 77% more, about as badly as a tuned base-stock rule,
+  while Odoo's reordering rule, which forecasts from recent sales, costs 35%
+  more and becomes the cheapest of all. The stress section of every report
+  shows this comparison.
 - **Trial-and-error methods.** PPO stays 3% to 4% above the optimum on the
   lost-sales test bed with the same budget, and TD3 does no better than the
   textbook rule. They are included as an independent check, not as an
   alternative.
+
+To train on a company's own items, point the config at the profiles file the
+backtest wrote (`items: {profiles: path/to/profiles.json}`); to continue from
+an existing policy instead of starting from the textbook rule, add
+`init: path/to/policy.pt`. Then pass the result to `backtest --policy`.
 
 A trained policy is saved with the config, seed and code version that
 produced it, and is refused without them. `replenishlab calibrate FOLDER
@@ -189,6 +266,65 @@ files are never modified.
 | 0 | No error |
 | 1 | Errors removed some rows or items; the rest can be used |
 | 2 | The data cannot be used (a required table or column is missing) |
+
+Data with sales but no purchase orders can still be used: write a
+`purchase_orders.csv` with its header only and state the lead time to assume
+in `replenishlab.yaml` (`calibration: {assumed_lead_time_days: 7}`). Every
+report then says that the lead time is an assumption.
+
+## Public data
+
+Real sales histories help to see how the policies behave on real demand
+patterns. The tool downloads nothing; you obtain the file and convert it:
+
+```
+pip install openpyxl
+replenishlab convert uci-online-retail "Online Retail.xlsx" --out .local/data/online-retail --top 300
+replenishlab backtest .local/data/online-retail
+```
+
+This reads the [UCI Online Retail](https://archive.ics.uci.edu/dataset/352/online+retail)
+file: 541,909 invoice lines of a UK gift-ware retailer, December 2010 to
+December 2011, under the CC BY 4.0 licence. The column names of the second
+edition and of CSV copies are read too, but only the first edition's workbook
+has been run. Postage, fees and manual corrections are left out, returns are
+netted within their day, and customer identifiers, countries and invoice
+numbers are dropped. The file has no purchase cost, no purchase orders and no
+stock levels, so three things are **assumed** and written to `CONVERSION.md`
+beside the tables: a gross margin (`--gross-margin`, 40%), a lead time
+(`--lead-time-days`, 7) and a holding rate. A backtest on such data compares
+policies on real demand under assumed costs; it says nothing about what the
+retailer actually did.
+
+`--top 300` keeps the 300 items with the largest revenue, and the two
+commands then take about three minutes. Without it, 2,339 items have enough
+history and the backtest takes about twenty minutes. What the reports say:
+
+| Policy | 300 best sellers: simulated | on the recorded year | All items: simulated | on the recorded year |
+|---|---|---|---|---|
+| Base-stock, tuned | 185.4 | 494 | 410.9 | 988 |
+| Capped base-stock, tuned | 187.2 | 513 | 414.9 | 1,021 |
+| Textbook newsvendor rule | 180.5 | 531 | 426.2 | 1,084 |
+| Odoo reordering rule, tuned | 252.3 | 589 | 587.1 | 1,216 |
+
+Cost per day, in pounds under the assumed costs. Two things to read in it:
+
+- **The simulator is optimistic here.** Every policy costs 2.5 to 2.7 times
+  more on the recorded year than in simulation, and serves about 95% of
+  demand where the simulation says 99%. The fitted models reproduce how much
+  is sold on a day, but not how demand moved through the year: November sold
+  1.8 times the average month, and one year of history cannot tell a season
+  from growth. The report prints the simulated cost beside the recorded one
+  and puts the factor at the top of its limits.
+- **The simulated ranking is not always the recorded one.** On the whole
+  catalogue the tuned base-stock rule is cheapest both ways. On the 300 best
+  sellers the textbook rule wins in simulation and loses on the recorded
+  year.
+
+The simulator cannot be validated on this file (no stock levels, no stated
+rule), and the report says "unvalidated" throughout. This example shows the
+tool on real demand; it also shows that the demand model needs a trend before
+its costs can be trusted on data like this.
 
 ## Design rules
 
