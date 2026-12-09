@@ -1,0 +1,63 @@
+# A small synthetic company: 200 items, two years of daily history.
+#
+#   replenishlab synth --config configs/synth_small.yaml --out .local/data/synth-small
+#   replenishlab validate .local/data/synth-small
+#
+# Every key is optional; the values below are the defaults. Ranges are
+# [low, high]. The same file and seed always give the same company.
+
+name: synth-small
+seed: 0
+n_items: 200
+history_days: 730
+start_date: 2025-01-01
+warmup_days: 90            # simulated before the first exported day, then discarded
+n_suppliers: 8
+n_categories: 6
+currency: EUR
+shortage_mode: lost_sales  # lost_sales | backlog
+holding_rate_per_year: 0.25
+
+items:
+  unit_cost: [0.5, 200.0]
+  markup: [0.15, 1.0]      # price = cost x (1 + markup)
+
+demand:
+  slow_mover_share: 0.35                  # hurdle model; the rest are negative binomial
+  fast_level: [1.0, 100.0]                # mean units per day
+  fast_variance_to_mean: [1.0, 8.0]       # 1 = Poisson
+  slow_adi: [1.5, 12.0]                   # average days between two sales
+  slow_size_mean: [1.0, 12.0]             # units per sale
+  slow_size_variance_to_mean: [1.0, 6.0]
+  weekday_amplitude: [0.0, 0.5]
+  yearly_amplitude: [0.0, 0.5]
+
+lead_time:
+  supplier_mean_days: [2.0, 30.0]
+  supplier_cv: [0.0, 0.5]                 # coefficient of variation: std / mean
+  item_factor: [0.8, 1.2]                 # item mean = supplier mean x factor
+
+constraints:
+  pack_share: 0.5
+  pack_sizes: [6, 10, 12, 20, 24, 50, 100]
+  pack_max_days_of_demand: 5.0
+  moq_share: 0.3
+  moq_days: [2.0, 15.0]                   # minimum order quantity, in days of demand
+  max_order_share: 0.1
+  max_order_days: 90.0
+
+policy:
+  type_shares:
+    min_max: 0.6
+    reorder_point_fixed_qty: 0.2
+    order_up_to: 0.2
+  safety_factor: [0.0, 2.5]               # low values under-protect and cause stockouts
+  cycle_days: [7.0, 30.0]                 # days of demand in one order
+  daily_review_share: 0.7
+  periodic_review_days: 7
+
+outputs:                                  # switch off to get a company with poorer data
+  stockout_flags: true
+  stock_snapshots: true
+  current_policy: true
+  true_demand: true
