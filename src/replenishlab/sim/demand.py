@@ -44,6 +44,12 @@ class Calendar:
         return len(self.weekday)
 
 
+def day_of_year(start: dt.date, days: int) -> IntArray:
+    """Day of the year (0 = 1 January) of ``days`` consecutive days from ``start``."""
+    dates = np.datetime64(start, "D") + np.arange(days)
+    return np.asarray((dates - dates.astype("datetime64[Y]")).astype(np.int64))
+
+
 @dataclass(frozen=True)
 class Seasonality:
     """Multiplicative weekday and month factors, each averaging one."""

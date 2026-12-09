@@ -17,6 +17,7 @@ from replenishlab.sim.engine import (
     Observation,
     SimOptions,
     SimState,
+    Simulation,
     Trajectory,
     simulate,
 )
@@ -56,6 +57,7 @@ __all__ = [
     "Seasonality",
     "SimOptions",
     "SimState",
+    "Simulation",
     "Streams",
     "Trajectory",
     "apply_constraints",

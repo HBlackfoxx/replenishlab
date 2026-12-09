@@ -24,6 +24,7 @@ import numpy as np
 import numpy.typing as npt
 
 from replenishlab.sim.constraints import RoundingMode, apply_constraints
+from replenishlab.sim.demand import Calendar, day_of_year
 from replenishlab.sim.profile import ItemBatch, protection_interval_forecast, safety_factor
 from replenishlab.sim.scenarios import Streams
 
@@ -59,7 +60,9 @@ class Observation:
     Quantities are in units; all arrays have one entry per row. ``reviewing``
     marks the rows that may order today; proposals for other rows are ignored.
     ``mu_pi`` and ``sigma_pi`` are the mean and standard deviation of demand
-    over the protection interval starting today.
+    over the protection interval starting today. ``received`` is what arrived
+    today; ``weekday`` (0 = Monday) and ``day_of_year`` (0 = 1 January) place
+    the day in the calendar.
     """
 
     day: int
@@ -73,6 +76,9 @@ class Observation:
     days_since_stockout: FloatArray
     _pipeline: FloatArray = field(repr=False)
     _sales: FloatArray | None = field(repr=False, default=None)
+    received: FloatArray | None = None
+    weekday: int = 0
+    day_of_year: int = 0
 
     @property
     def position(self) -> FloatArray:
@@ -89,6 +95,10 @@ class Observation:
         if not 1 <= days < width:
             return np.zeros(len(self.on_hand))
         return np.asarray(self._pipeline[:, (self.day + days) % width])
+
+    def arrivals(self) -> FloatArray:
+        """Quantity due in 0, 1, 2, ... days, one column each; column 0 is always empty."""
+        return np.asarray(self._ordered_pipeline())
 
     def arriving_within(self, days: npt.ArrayLike) -> FloatArray:
         """Quantity due within the next ``days`` days; ``days`` may differ per row."""
@@ -228,6 +238,287 @@ def initial_state(batch: ItemBatch, streams: Streams, width: int) -> SimState:
     return SimState(on_hand, np.zeros(rows), pipeline)
 
 
+_TOTALS = (
+    "cost",
+    "holding_cost",
+    "shortage_cost",
+    "ordering_cost",
+    "demand",
+    "sales",
+    "unmet",
+    "stock",
+    "orders",
+    "order_quantity",
+    "adjustment",
+    "stockout_days",
+    "empty_days",
+)
+_RECORDS = (
+    "demand",
+    "sales",
+    "unmet",
+    "received",
+    "on_hand",
+    "backlog",
+    "raw_order",
+    "order",
+    "cost",
+    "stock_change",
+)
+
+
+class Simulation:
+    """A run that is advanced one day at a time.
+
+    ``simulate`` drives it to the end with a controller; the Gymnasium
+    environment drives it step by step. Each day has two halves:
+    ``observe`` applies adjustments and receipts and returns what a controller
+    sees, then ``advance`` places the orders, serves demand and charges costs.
+
+    After ``advance``, ``cost_today``, ``sold_today`` and ``order_today`` hold
+    the figures of the day just finished.
+    """
+
+    def __init__(
+        self,
+        batch: ItemBatch,
+        streams: Streams,
+        *,
+        history_days: int = 0,
+        options: SimOptions | None = None,
+        start: SimState | None = None,
+        record: bool = False,
+    ) -> None:
+        self.options = options or SimOptions()
+        self.batch, self.streams = batch, streams
+        rows, days = batch.size, streams.n_days
+        if streams.demand.shape[0] != rows:
+            raise ValueError(f"streams have {streams.demand.shape[0]} rows, the batch has {rows}")
+        self.rows, self.n_days, self.day = rows, days, 0
+        lead_time = streams.lead_time
+
+        width = int(lead_time.max()) + 1 if lead_time.size else 1
+        if start is not None:
+            width = max(width, start.pipeline.shape[1])
+        self.width = width
+        state = start if start is not None else initial_state(batch, streams, width)
+        self.on_hand = state.on_hand.astype(np.float64).copy()
+        self.backlog = state.backlog.astype(np.float64).copy()
+        # Circular buffer: slot (day + k) % width holds what arrives k days from `day`.
+        self.pipeline = np.zeros((rows, width))
+        self.pipeline[:, : state.pipeline.shape[1]] = state.pipeline
+        self.pipeline[:, 0] = 0.0
+        self.on_order = self.pipeline.sum(axis=1)
+        # With random yield the planner counts what was ordered until it arrives, while
+        # `pipeline` holds what will really arrive. Without it the two are the same array.
+        self.random_yield = streams.yield_factor is not None
+        self.expected = self.pipeline.copy() if self.random_yield else self.pipeline
+
+        self.forecast = streams.forecast(batch.profiles)
+        self.any_backlog = not bool(batch.lost_sales.all())
+        self.daily_review = bool((batch.review_period == 1).all())
+        self._every_row = np.ones(rows, dtype=np.bool_)
+        self._row_index = np.arange(rows)
+        self._no_order = np.zeros(rows)
+        self.latest_arrival = np.zeros(rows, dtype=np.int64)
+        self.since_stockout = np.full(rows, 365.0)
+        calendar = Calendar.from_start(streams.start_date, days)
+        self._weekday = calendar.weekday
+        self._day_of_year = day_of_year(streams.start_date, days)
+
+        self.history = max(int(history_days), 0)
+        self.past_sales = np.zeros((rows, self.history)) if self.history else None
+        self.totals = {name: np.zeros(rows) for name in _TOTALS}
+        self.record = record
+        self.records: dict[str, FloatArray] = (
+            {name: np.zeros((rows, days)) for name in _RECORDS} if record else {}
+        )
+        self._received = self._no_order
+        self._reviewing = self._every_row
+        self._day_open = False
+        self.cost_today = self._no_order
+        self.sold_today = self._no_order
+        self.order_today = self._no_order
+
+    @property
+    def done(self) -> bool:
+        return self.day >= self.n_days
+
+    def begin_day(self) -> bool:
+        """Apply today's adjustments and receipts; say whether any row reviews today."""
+        day = self.day
+        on_hand = self.on_hand
+        adjustment = self.streams.stock_adjustment
+        if adjustment is not None:
+            before = on_hand.copy()
+            on_hand += adjustment[:, day]
+            np.maximum(on_hand, 0.0, out=on_hand)
+            if self.record:
+                self.records["stock_change"][:, day] = on_hand - before
+        slot = day % self.width
+        received = self.pipeline[:, slot].copy()
+        self.pipeline[:, slot] = 0.0
+        on_hand += received
+        if not self.random_yield:
+            self.on_order -= received
+        else:
+            self.on_order -= self.expected[:, slot]
+            self.expected[:, slot] = 0.0
+        if self.any_backlog:
+            served = np.minimum(on_hand, self.backlog)
+            on_hand -= served
+            self.backlog -= served
+        self._received = received
+        self._reviewing = (
+            self._every_row if self.daily_review else (day % self.batch.review_period) == 0
+        )
+        self._day_open = True
+        return self.daily_review or bool(self._reviewing.any())
+
+    def observation(self) -> Observation:
+        """What a controller sees today. ``begin_day`` must have been called."""
+        day, item = self.day, self.batch.item_index
+        return Observation(
+            day=day,
+            batch=self.batch,
+            reviewing=self._reviewing,
+            on_hand=self.on_hand,
+            backlog=self.backlog,
+            on_order=self.on_order,
+            mu_pi=self.forecast.mean[item, day],
+            sigma_pi=self.forecast.std[item, day],
+            days_since_stockout=self.since_stockout,
+            _pipeline=self.expected,
+            _sales=self.past_sales,
+            received=self._received,
+            weekday=int(self._weekday[day]),
+            day_of_year=int(self._day_of_year[day]),
+        )
+
+    def observe(self) -> Observation:
+        """Begin the day if needed and return the observation."""
+        if not self._day_open:
+            self.begin_day()
+        return self.observation()
+
+    def advance(self, raw_order: FloatArray | None = None) -> None:
+        """Place today's orders (None: nobody orders), serve demand, charge costs."""
+        if not self._day_open:
+            self.begin_day()
+        day, batch, options = self.day, self.batch, self.options
+        on_hand, backlog = self.on_hand, self.backlog
+        lost = batch.lost_sales
+        received = self._received
+
+        raw, quantity = self._no_order, self._no_order
+        if raw_order is not None:
+            raw = np.asarray(raw_order, dtype=np.float64)
+            if not self.daily_review:
+                raw = np.where(self._reviewing, raw, 0.0)
+            quantity = apply_constraints(
+                raw,
+                batch.pack_size,
+                batch.moq,
+                batch.max_order_qty,
+                rounding=options.rounding,
+                moq_threshold=options.moq_threshold,
+            )
+            wait = self.streams.lead_time[:, day]
+            if options.no_crossing:
+                arrival = np.maximum(day + wait, self.latest_arrival)
+                self.latest_arrival = np.where(quantity > 0, arrival, self.latest_arrival)
+                wait = arrival - day
+            arriving = quantity
+            yield_factor = self.streams.yield_factor
+            if yield_factor is not None:
+                arriving = quantity * yield_factor[:, day]
+                arriving = np.where(batch.integer_units, np.floor(arriving + 0.5), arriving)
+            later, later_expected = arriving, quantity
+            immediate = wait == 0
+            if immediate.any():
+                arrived_now = np.where(immediate, arriving, 0.0)
+                later = arriving - arrived_now
+                later_expected = np.where(immediate, 0.0, quantity)
+                on_hand += arrived_now
+                received = received + arrived_now
+                if self.any_backlog:
+                    served = np.minimum(on_hand, backlog)
+                    on_hand -= served
+                    backlog -= served
+            arrival_slot = (day + wait) % self.width
+            self.pipeline[self._row_index, arrival_slot] += later
+            if yield_factor is not None:
+                self.expected[self._row_index, arrival_slot] += later_expected
+            self.on_order += later_expected
+
+        # Demand.
+        wanted = self.streams.demand[:, day]
+        sold = np.minimum(on_hand, wanted)
+        on_hand -= sold
+        unmet = wanted - sold
+        if self.any_backlog:
+            backlog += np.where(lost, 0.0, unmet)
+        stockout = (on_hand <= 0) & (unmet > 0)
+        self.since_stockout = np.where(stockout, 0.0, self.since_stockout + 1.0)
+        if self.past_sales is not None:
+            self.past_sales[:, day % self.history] = sold
+
+        # Cost.
+        holding_today = batch.holding_cost * on_hand
+        shortage_today = batch.shortage_cost * (
+            np.where(lost, unmet, backlog) if self.any_backlog else unmet
+        )
+        ordered = quantity > 0
+        ordering_today = batch.fixed_order_cost * ordered
+        cost_today = holding_today + shortage_today + ordering_today
+
+        # Record.
+        if day >= self.streams.warmup_days:
+            totals = self.totals
+            totals["cost"] += cost_today
+            totals["holding_cost"] += holding_today
+            totals["shortage_cost"] += shortage_today
+            totals["ordering_cost"] += ordering_today
+            totals["demand"] += wanted
+            totals["sales"] += sold
+            totals["unmet"] += unmet
+            totals["stock"] += on_hand
+            totals["orders"] += ordered
+            totals["order_quantity"] += quantity
+            totals["adjustment"] += np.abs(np.where(np.isfinite(raw), raw, 0.0) - quantity)
+            totals["stockout_days"] += stockout
+            totals["empty_days"] += on_hand <= 0
+        if self.record:
+            records = self.records
+            records["demand"][:, day] = wanted
+            records["sales"][:, day] = sold
+            records["unmet"][:, day] = unmet
+            records["received"][:, day] = received
+            records["on_hand"][:, day] = on_hand
+            records["backlog"][:, day] = backlog
+            records["raw_order"][:, day] = raw
+            records["order"][:, day] = quantity
+            records["cost"][:, day] = cost_today
+        self.cost_today, self.sold_today, self.order_today = cost_today, sold, quantity
+        self.day = day + 1
+        self._day_open = False
+
+    def state(self) -> SimState:
+        """Stock now; ``pipeline[row, k]`` is what arrives in ``k`` days."""
+        ordered = self.pipeline[:, (self.day + np.arange(self.width)) % self.width]
+        return SimState(self.on_hand.copy(), self.backlog.copy(), ordered)
+
+    def result(self) -> Trajectory:
+        return Trajectory(
+            batch=self.batch,
+            n_days=self.n_days,
+            warmup_days=self.streams.warmup_days,
+            final_state=self.state(),
+            records=self.records,
+            **self.totals,
+        )
+
+
 def simulate(
     batch: ItemBatch,
     streams: Streams,
@@ -242,210 +533,18 @@ def simulate(
     ``start`` overrides the random initial state. With ``record=True`` the
     day-by-day arrays are kept, which costs memory: use it for small runs.
     """
-    options = options or SimOptions()
-    rows, days = batch.size, streams.n_days
-    if streams.demand.shape[0] != rows:
-        raise ValueError(f"streams have {streams.demand.shape[0]} rows, the batch has {rows}")
-    demand, lead_time = streams.demand, streams.lead_time
-
-    width = int(lead_time.max()) + 1 if lead_time.size else 1
-    if start is not None:
-        width = max(width, start.pipeline.shape[1])
-    state = start if start is not None else initial_state(batch, streams, width)
-    on_hand = state.on_hand.astype(np.float64).copy()
-    backlog = state.backlog.astype(np.float64).copy()
-    # Circular buffer: slot (day + k) % width holds what arrives k days from `day`.
-    pipeline = np.zeros((rows, width))
-    pipeline[:, : state.pipeline.shape[1]] = state.pipeline
-    pipeline[:, 0] = 0.0
-    on_order = pipeline.sum(axis=1)
-    # With random yield the planner counts what was ordered until it arrives, while
-    # `pipeline` holds what will really arrive. Without it the two are the same array.
-    yield_factor = streams.yield_factor
-    expected = pipeline.copy() if yield_factor is not None else pipeline
-    adjustment = streams.stock_adjustment
-
-    forecast = streams.forecast(batch.profiles)
-    item = batch.item_index
-    holding, shortage, fixed = batch.holding_cost, batch.shortage_cost, batch.fixed_order_cost
-    lost = batch.lost_sales
-    any_backlog = not bool(lost.all())
-    review = batch.review_period
-    daily_review = bool((review == 1).all())
-    every_row = np.ones(rows, dtype=np.bool_)
-    row_index = np.arange(rows)
-    latest_arrival = np.zeros(rows, dtype=np.int64)
-    since_stockout = np.full(rows, 365.0)
-
-    history = max(int(controller.history_days), 0)
-    past_sales = np.zeros((rows, history)) if history else None
-
-    totals = {
-        name: np.zeros(rows)
-        for name in (
-            "cost",
-            "holding_cost",
-            "shortage_cost",
-            "ordering_cost",
-            "demand",
-            "sales",
-            "unmet",
-            "stock",
-            "orders",
-            "order_quantity",
-            "adjustment",
-            "stockout_days",
-            "empty_days",
-        )
-    }
-    records: dict[str, FloatArray] = {}
-    if record:
-        records = {
-            name: np.zeros((rows, days))
-            for name in (
-                "demand",
-                "sales",
-                "unmet",
-                "received",
-                "on_hand",
-                "backlog",
-                "raw_order",
-                "order",
-                "cost",
-                "stock_change",
-            )
-        }
-
-    controller.reset(batch)
-    no_order = np.zeros(rows)
-    for day in range(days):
-        # 1. Adjust (when the streams carry adjustments), then receive.
-        if adjustment is not None:
-            before = on_hand.copy()
-            on_hand += adjustment[:, day]
-            np.maximum(on_hand, 0.0, out=on_hand)
-            if record:
-                records["stock_change"][:, day] = on_hand - before
-        slot = day % width
-        received = pipeline[:, slot].copy()
-        pipeline[:, slot] = 0.0
-        on_hand += received
-        if yield_factor is None:
-            on_order -= received
-        else:
-            on_order -= expected[:, slot]
-            expected[:, slot] = 0.0
-        if any_backlog:
-            served = np.minimum(on_hand, backlog)
-            on_hand -= served
-            backlog -= served
-
-        # 2. Review and order.
-        reviewing = every_row if daily_review else (day % review) == 0
-        raw, quantity = no_order, no_order
-        if daily_review or reviewing.any():
-            observation = Observation(
-                day=day,
-                batch=batch,
-                reviewing=reviewing,
-                on_hand=on_hand,
-                backlog=backlog,
-                on_order=on_order,
-                mu_pi=forecast.mean[item, day],
-                sigma_pi=forecast.std[item, day],
-                days_since_stockout=since_stockout,
-                _pipeline=expected,
-                _sales=past_sales,
-            )
-            raw = np.asarray(controller.act(observation), dtype=np.float64)
-            if not daily_review:
-                raw = np.where(reviewing, raw, 0.0)
-            quantity = apply_constraints(
-                raw,
-                batch.pack_size,
-                batch.moq,
-                batch.max_order_qty,
-                rounding=options.rounding,
-                moq_threshold=options.moq_threshold,
-            )
-            wait = lead_time[:, day]
-            if options.no_crossing:
-                arrival = np.maximum(day + wait, latest_arrival)
-                latest_arrival = np.where(quantity > 0, arrival, latest_arrival)
-                wait = arrival - day
-            arriving = quantity
-            if yield_factor is not None:
-                arriving = quantity * yield_factor[:, day]
-                arriving = np.where(batch.integer_units, np.floor(arriving + 0.5), arriving)
-            later, later_expected = arriving, quantity
-            immediate = wait == 0
-            if immediate.any():
-                arrived_now = np.where(immediate, arriving, 0.0)
-                later = arriving - arrived_now
-                later_expected = np.where(immediate, 0.0, quantity)
-                on_hand += arrived_now
-                received = received + arrived_now
-                if any_backlog:
-                    served = np.minimum(on_hand, backlog)
-                    on_hand -= served
-                    backlog -= served
-            arrival_slot = (day + wait) % width
-            pipeline[row_index, arrival_slot] += later
-            if yield_factor is not None:
-                expected[row_index, arrival_slot] += later_expected
-            on_order += later_expected
-
-        # 3. Demand.
-        wanted = demand[:, day]
-        sold = np.minimum(on_hand, wanted)
-        on_hand -= sold
-        unmet = wanted - sold
-        if any_backlog:
-            backlog += np.where(lost, 0.0, unmet)
-        stockout = (on_hand <= 0) & (unmet > 0)
-        since_stockout = np.where(stockout, 0.0, since_stockout + 1.0)
-        if past_sales is not None:
-            past_sales[:, day % history] = sold
-
-        # 4. Cost.
-        holding_today = holding * on_hand
-        shortage_today = shortage * (np.where(lost, unmet, backlog) if any_backlog else unmet)
-        ordered = quantity > 0
-        ordering_today = fixed * ordered
-        cost_today = holding_today + shortage_today + ordering_today
-
-        # 5. Record.
-        if day >= streams.warmup_days:
-            totals["cost"] += cost_today
-            totals["holding_cost"] += holding_today
-            totals["shortage_cost"] += shortage_today
-            totals["ordering_cost"] += ordering_today
-            totals["demand"] += wanted
-            totals["sales"] += sold
-            totals["unmet"] += unmet
-            totals["stock"] += on_hand
-            totals["orders"] += ordered
-            totals["order_quantity"] += quantity
-            totals["adjustment"] += np.abs(np.where(np.isfinite(raw), raw, 0.0) - quantity)
-            totals["stockout_days"] += stockout
-            totals["empty_days"] += on_hand <= 0
-        if record:
-            records["demand"][:, day] = wanted
-            records["sales"][:, day] = sold
-            records["unmet"][:, day] = unmet
-            records["received"][:, day] = received
-            records["on_hand"][:, day] = on_hand
-            records["backlog"][:, day] = backlog
-            records["raw_order"][:, day] = raw
-            records["order"][:, day] = quantity
-            records["cost"][:, day] = cost_today
-
-    ordered_pipeline = pipeline[:, (days + np.arange(width)) % width]
-    return Trajectory(
-        batch=batch,
-        n_days=days,
-        warmup_days=streams.warmup_days,
-        final_state=SimState(on_hand, backlog, ordered_pipeline),
-        records=records,
-        **totals,
+    run = Simulation(
+        batch,
+        streams,
+        history_days=controller.history_days,
+        options=options,
+        start=start,
+        record=record,
     )
+    controller.reset(batch)
+    while not run.done:
+        if run.begin_day():
+            run.advance(controller.act(run.observation()))
+        else:
+            run.advance()
+    return run.result()
