@@ -598,6 +598,76 @@ def test_lead_time_distribution_has_the_asked_mean_and_spread() -> None:
     assert spread / mean == pytest.approx(0.4, rel=0.08)
 
 
+def test_fine_tuning_starts_from_the_saved_policy(
+    trained: trainer_module.TrainingResult, tmp_path: Path
+) -> None:
+    """FR-LRN-07: the network, its head and its gate come from the file, not the config."""
+    source = write_training(trained, tmp_path / "source")[0]
+    tuned = train(quick(steps=2, validate_every=2, init=source, head="quantity", hidden=(8,)))
+    assert tuned.policy.head == trained.policy.head
+    assert tuned.policy.net.hidden == trained.policy.net.hidden
+    # Two more steps leave it where the first run ended: well below the classical rule.
+    assert tuned.validation["learned"] < 0.98 * tuned.validation["newsvendor"]
+    assert tuned.validation["learned"] == pytest.approx(trained.validation["learned"], rel=0.02)
+    assert tuned.config.init == source
+
+
+def test_evaluate_sets_trained_policies_against_the_classical_ones(
+    trained: trainer_module.TrainingResult, tmp_path: Path
+) -> None:
+    """FR-EVA-03, FR-EVA-05: several training runs, and the list of where classical wins."""
+    import json
+
+    from typer.testing import CliRunner
+
+    from replenishlab.cli import app
+
+    policy = write_training(trained, tmp_path / "train")[0].as_posix()
+    quick_study = [
+        "scenarios: 4",
+        "horizon_days: 120",
+        "tune_scenarios: 2",
+        "tune_horizon_days: 120",
+        "resamples: 100",
+        "stress: false",
+        "policies: [capped_base_stock]",
+    ]
+    config = tmp_path / "evaluate.yaml"
+    lines = ["name: learned", "items:", "  suite: lost_sales_testbed", "learned:"]
+    lines += [f"  - {policy}", f"  - {policy}", *quick_study]
+    config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    out = tmp_path / "run"
+    arguments = ["evaluate", "--config", str(config), "--out", str(out)]
+    result = CliRunner().invoke(app, arguments)
+    assert result.exit_code == 0, result.output
+    data = json.loads((out / "evaluation_report.json").read_text(encoding="utf-8"))
+    assert data["focus"] == "learned"
+    assert data["training_runs"]["runs"] == 2
+    assert not data["training_runs"]["enough"]
+    assert data["classical_wins"]["items"] == 32
+    assert [run["item_days"] > 0 for run in data["budgets"]["training"]] == [True, True]
+    markdown = (out / "evaluation_report.md").read_text(encoding="utf-8")
+    assert "Reference policy for the comparisons: **Learned policy**" in markdown
+    assert "at least 5 training runs" in markdown
+    assert "Learned policy, run 2" in markdown
+
+    # On other items than it was trained on, the policy hands every item to the fallback.
+    lines = ["items:", "  suite: fixed_cost", "learned:", f"  - {policy}", *quick_study]
+    config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    result = CliRunner().invoke(app, arguments)
+    assert result.exit_code == 0, result.output
+    markdown = (out / "evaluation_report.md").read_text(encoding="utf-8")
+    assert "16 of 16 items lie outside what the learned policy was trained on" in markdown
+
+    junk = tmp_path / "junk.pt"
+    junk.write_text("no", encoding="utf-8")
+    lines = ["items:", "  suite: fixed_cost", f"learned: [{junk.as_posix()}]"]
+    config.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    refused = CliRunner().invoke(app, arguments)
+    assert refused.exit_code == 2
+    assert "not a policy file" in refused.output
+
+
 # --------------------------------------------------------------------------------------
 # The train command
 # --------------------------------------------------------------------------------------

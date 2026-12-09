@@ -23,6 +23,7 @@ import torch
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from replenishlab.evaluate.suites import SUITES
+from replenishlab.learn.artifact import ArtifactError, load_policy
 from replenishlab.learn.family import ItemFamily
 from replenishlab.learn.features import N_FEATURES
 from replenishlab.learn.gradcheck import GradientCheck, run_gradient_checks
@@ -76,11 +77,16 @@ class TrainConfig(_Model):
     ended with, so no simulated day is spent on warming up again. With a
     randomized family, new items are drawn every ``refresh_every`` steps and
     their first step discards ``warmup_days`` days.
+
+    ``init`` names a policy file to start from (fine-tuning, FR-LRN-07): the
+    network, its head and its ordering gate are taken from that file, and
+    ``head``, ``gate``, ``cap_start`` and ``hidden`` are ignored.
     """
 
     name: str = "policy"
     seed: int = Field(default=0, ge=0)
     items: ItemsConfig
+    init: Path | None = None
     head: HeadName = "capped"
     gate: bool | Literal["auto"] = "auto"
     cap_start: float = Field(default=1.0, gt=0.0)
@@ -233,8 +239,17 @@ def train(
             config.validation_items,
         )
 
-    gate = _needs_gate(validation_items) if config.gate == "auto" else bool(config.gate)
-    head = HeadConfig(name=config.head, gate=gate, cap_start=config.cap_start)
+    source: LearnedPolicy | None = None
+    if config.init is not None:
+        source = load_policy(config.init)
+        if not isinstance(source.net, PolicyNet):
+            raise ArtifactError(f"{config.init}: cannot continue training this policy")
+        head, hidden = source.head, source.net.hidden
+        say(f"starting from {config.init} (head {head.name}, gate {head.gate})")
+    else:
+        gate = _needs_gate(validation_items) if config.gate == "auto" else bool(config.gate)
+        head = HeadConfig(name=config.head, gate=gate, cap_start=config.cap_start)
+        hidden = config.hidden
     settings = RolloutSettings(
         project=config.train_projection,
         order_indicator=config.order_indicator,
@@ -253,7 +268,10 @@ def train(
                 "gradient check failed: " + "; ".join(check.describe() for check in failed)
             )
 
-    net = PolicyNet(N_FEATURES, head.n_outputs, config.hidden).to(device=device, dtype=dtype)
+    net = PolicyNet(N_FEATURES, head.n_outputs, hidden)
+    if source is not None:
+        net.load_state_dict(source.net.state_dict())
+    net = net.to(device=device, dtype=dtype)
     optimizer = torch.optim.Adam(net.parameters(), lr=config.learning_rate)
     decay = config.final_learning_rate_share ** (1.0 / max(config.steps, 1))
     scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=decay)
