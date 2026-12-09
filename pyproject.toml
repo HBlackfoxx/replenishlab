@@ -61,5 +61,5 @@ allowed-confusables = ["σ"]
 [tool.mypy]
 python_version = "3.12"
 strict = true
-files = ["src", "tests", "scripts"]
+files = ["src", "tests", "scripts", "examples"]
 plugins = ["pydantic.mypy"]

@@ -1,8 +1,9 @@
 # ReplenishLab
 
-> Working name. Status: **early development**. Data loading, validation and the
-> synthetic company generator work; the simulator, policies and ERP add-on do
-> not exist yet.
+> Working name. Status: **early development**. Data loading and validation, the
+> synthetic company generator, the simulator and the classical policies work.
+> Calibration from company data, learned policies and the ERP add-on do not
+> exist yet.
 
 ReplenishLab is an open-source framework that turns a company's ordinary ERP
 exports into a calibrated inventory simulator, trains reinforcement learning
@@ -26,6 +27,21 @@ ERP exports ──► canonical tables ──► calibrated simulator ──► 
 |---|---|
 | `replenishlab synth` | Generates a synthetic company: the tables a real company would export, plus the true parameters behind them |
 | `replenishlab validate` | Checks a folder of tables and writes a data-quality report (Markdown and JSON) |
+
+From Python, the library also provides:
+
+| Part | What it does |
+|---|---|
+| `replenishlab.sim` | A fast inventory simulator: lost sales or backlog, random lead times, and a constraint layer that makes every order feasible (pack size, minimum and maximum order) whatever a policy proposes |
+| `replenishlab.policies` | Classical rules (base-stock, min/max, reorder point with fixed quantity, capped base-stock, constant order, newsvendor), Odoo 20's own reordering rule and purchase suggestion, tuning of their parameters by simulation, and the exact optimal policy for small items |
+| `replenishlab.evaluate` | Policies compared on identical random scenarios, with a confidence interval on the difference |
+
+`examples/compare_policies.py` tunes two rules on one item, compares them on
+scenarios neither has seen, and prints the exact optimum beside them.
+
+The simulator and the exact solver are checked against each other and against
+the literature: on the 32 instances of the classic lost-sales test bed
+(Zipkin, 2008) the solver reproduces the published optimal costs.
 
 ## Quick start
 
@@ -94,7 +110,9 @@ python scripts/check.py
 
 The check script runs the formatter, the linter, the type checker and the
 tests. `--fix` lets the formatter rewrite files first; `--all-pythons` also
-runs the tests on Python 3.12, 3.13 and 3.14 (needs [uv](https://docs.astral.sh/uv/)).
+runs the tests on Python 3.12, 3.13 and 3.14 (needs [uv](https://docs.astral.sh/uv/));
+`--slow` adds the eight largest benchmark instances, which take about ten
+minutes.
 
 ## Local workspace
 
