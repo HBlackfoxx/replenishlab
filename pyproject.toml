@@ -1,0 +1,59 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "replenishlab"
+version = "0.1.0.dev0"
+description = "From ERP exports to a calibrated inventory simulator, learned replenishment policies and an honest comparison with classical ones."
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=2.5",
+    "pandas>=3.0",
+    "pyarrow>=22",
+    "pydantic>=2.10",
+    "pyyaml>=6.0",
+    "typer>=0.15",
+]
+
+[project.optional-dependencies]
+dev = [
+    "hypothesis>=6.150",
+    "mypy>=2.0",
+    "pandas-stubs>=3.0",
+    "pytest>=9.0",
+    "ruff>=0.14",
+    "types-pyyaml>=6.0",
+]
+
+[project.scripts]
+replenishlab = "replenishlab.cli:app"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/replenishlab"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+filterwarnings = ["error"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "C4", "PIE", "RET", "PTH", "NPY", "PD", "RUF"]
+ignore = [
+    "PD010",  # pivot and unstack are the right tools when there is nothing to aggregate
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["B011"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+files = ["src", "tests", "scripts"]
+plugins = ["pydantic.mypy"]
