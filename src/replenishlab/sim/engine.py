@@ -23,7 +23,7 @@ from typing import Protocol
 import numpy as np
 import numpy.typing as npt
 
-from replenishlab.sim.constraints import RoundingMode, apply_constraints
+from replenishlab.sim.constraints import RoundingMode, apply_constraints, violates_constraints
 from replenishlab.sim.demand import Calendar, day_of_year
 from replenishlab.sim.profile import ItemBatch, protection_interval_forecast, safety_factor
 from replenishlab.sim.scenarios import Streams
@@ -146,6 +146,12 @@ class Trajectory:
 
     ``stockout_days`` counts days with unmet demand; ``empty_days`` counts days
     that end with nothing on hand, which is what a stock snapshot can show.
+
+    ``details`` is filled when the run was made with ``detailed=True``. It holds
+    what the evaluation protocol needs beyond the totals, counted per review
+    cycle (the days from one review to the next): the number of cycles and of
+    cycles with a stockout, sums and sums of squares of the orders placed and
+    of the demand per cycle, and the number of orders that broke a constraint.
     """
 
     batch: ItemBatch
@@ -166,6 +172,7 @@ class Trajectory:
     empty_days: FloatArray
     final_state: SimState
     records: dict[str, FloatArray] = field(default_factory=dict)
+    details: dict[str, FloatArray] = field(default_factory=dict)
 
     @property
     def measured_days(self) -> int:
@@ -204,6 +211,46 @@ class Trajectory:
     def mean_adjustment(self) -> FloatArray:
         """Mean distance between raw proposal and final order, per day."""
         return self.adjustment / self.measured_days
+
+    def _detail(self, name: str) -> FloatArray:
+        if not self.details:
+            raise RuntimeError("this run kept no details; simulate with detailed=True")
+        return self.details[name]
+
+    @property
+    def cycle_service_level(self) -> FloatArray:
+        """Share of review cycles in which no demand went unserved (1 without any cycle)."""
+        cycles = self._detail("cycles")
+        missed = np.divide(
+            self._detail("stockout_cycles"), cycles, out=np.zeros_like(cycles), where=cycles > 0
+        )
+        return np.asarray(1.0 - missed)
+
+    @property
+    def order_variability_ratio(self) -> FloatArray:
+        """Variance of the orders over variance of the demand, both per review cycle.
+
+        Above one, the policy passes demand swings on to the supplier larger
+        than it received them (the bullwhip effect). Not-a-number where demand
+        did not vary or fewer than two cycles were measured.
+        """
+
+        def variance(total: str, squares: str, count: FloatArray) -> FloatArray:
+            mean = np.divide(self._detail(total), count, out=np.zeros_like(count), where=count > 0)
+            second = np.divide(
+                self._detail(squares), count, out=np.zeros_like(count), where=count > 0
+            )
+            return np.asarray(np.maximum(second - mean**2, 0.0))
+
+        orders = variance("order_sum", "order_squares", self._detail("reviews"))
+        demand = variance("cycle_demand_sum", "cycle_demand_squares", self._detail("cycles"))
+        enough = (self._detail("cycles") >= 2) & (demand > 0)
+        return np.divide(orders, demand, out=np.full_like(orders, np.nan), where=enough)
+
+    @property
+    def violations(self) -> FloatArray:
+        """Orders that broke a hard constraint. The constraint layer makes this zero."""
+        return self._detail("violations")
 
 
 def initial_state(batch: ItemBatch, streams: Streams, width: int) -> SimState:
@@ -253,6 +300,16 @@ _TOTALS = (
     "stockout_days",
     "empty_days",
 )
+_DETAILS = (
+    "reviews",
+    "order_sum",
+    "order_squares",
+    "cycles",
+    "stockout_cycles",
+    "cycle_demand_sum",
+    "cycle_demand_squares",
+    "violations",
+)
 _RECORDS = (
     "demand",
     "sales",
@@ -288,6 +345,7 @@ class Simulation:
         options: SimOptions | None = None,
         start: SimState | None = None,
         record: bool = False,
+        detailed: bool = False,
     ) -> None:
         self.options = options or SimOptions()
         self.batch, self.streams = batch, streams
@@ -333,6 +391,14 @@ class Simulation:
         self.records: dict[str, FloatArray] = (
             {name: np.zeros((rows, days)) for name in _RECORDS} if record else {}
         )
+        self.details: dict[str, FloatArray] = (
+            {name: np.zeros(rows) for name in _DETAILS} if detailed else {}
+        )
+        # The review cycle each row is in: its demand so far, whether it had a
+        # stockout, and whether it began after the warm-up.
+        self._cycle_demand = np.zeros(rows)
+        self._cycle_stockout = np.zeros(rows, dtype=np.bool_)
+        self._cycle_counts = np.zeros(rows, dtype=np.bool_)
         self._received = self._no_order
         self._reviewing = self._every_row
         self._day_open = False
@@ -451,6 +517,10 @@ class Simulation:
                 self.expected[self._row_index, arrival_slot] += later_expected
             self.on_order += later_expected
 
+        measured = day >= self.streams.warmup_days
+        if self.details:
+            self._close_cycles(quantity, measured)
+
         # Demand.
         wanted = self.streams.demand[:, day]
         sold = np.minimum(on_hand, wanted)
@@ -459,6 +529,9 @@ class Simulation:
         if self.any_backlog:
             backlog += np.where(lost, 0.0, unmet)
         stockout = (on_hand <= 0) & (unmet > 0)
+        if self.details:
+            self._cycle_demand += wanted
+            self._cycle_stockout |= unmet > 0
         self.since_stockout = np.where(stockout, 0.0, self.since_stockout + 1.0)
         if self.past_sales is not None:
             self.past_sales[:, day % self.history] = sold
@@ -473,7 +546,7 @@ class Simulation:
         cost_today = holding_today + shortage_today + ordering_today
 
         # Record.
-        if day >= self.streams.warmup_days:
+        if measured:
             totals = self.totals
             totals["cost"] += cost_today
             totals["holding_cost"] += holding_today
@@ -503,6 +576,25 @@ class Simulation:
         self.day = day + 1
         self._day_open = False
 
+    def _close_cycles(self, quantity: FloatArray, measured: bool) -> None:
+        """At a review: count the cycle that ends and the order that opens the next."""
+        reviewing, details, batch = self._reviewing, self.details, self.batch
+        ended = reviewing & self._cycle_counts
+        details["cycles"] += ended
+        details["stockout_cycles"] += ended & self._cycle_stockout
+        details["cycle_demand_sum"] += np.where(ended, self._cycle_demand, 0.0)
+        details["cycle_demand_squares"] += np.where(ended, self._cycle_demand**2, 0.0)
+        self._cycle_demand = np.where(reviewing, 0.0, self._cycle_demand)
+        self._cycle_stockout = self._cycle_stockout & ~reviewing
+        self._cycle_counts = np.where(reviewing, measured, self._cycle_counts)
+        if measured:
+            details["reviews"] += reviewing
+            details["order_sum"] += quantity
+            details["order_squares"] += quantity**2
+            details["violations"] += violates_constraints(
+                quantity, batch.pack_size, batch.moq, batch.max_order_qty
+            )
+
     def state(self) -> SimState:
         """Stock now; ``pipeline[row, k]`` is what arrives in ``k`` days."""
         ordered = self.pipeline[:, (self.day + np.arange(self.width)) % self.width]
@@ -515,6 +607,7 @@ class Simulation:
             warmup_days=self.streams.warmup_days,
             final_state=self.state(),
             records=self.records,
+            details=self.details,
             **self.totals,
         )
 
@@ -527,11 +620,14 @@ def simulate(
     options: SimOptions | None = None,
     start: SimState | None = None,
     record: bool = False,
+    detailed: bool = False,
 ) -> Trajectory:
     """Run a controller on pre-sampled streams and return what it cost.
 
     ``start`` overrides the random initial state. With ``record=True`` the
     day-by-day arrays are kept, which costs memory: use it for small runs.
+    ``detailed=True`` also counts review cycles, order variability and
+    constraint violations, for evaluation reports.
     """
     run = Simulation(
         batch,
@@ -540,6 +636,7 @@ def simulate(
         options=options,
         start=start,
         record=record,
+        detailed=detailed,
     )
     controller.reset(batch)
     while not run.done:

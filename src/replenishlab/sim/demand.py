@@ -324,3 +324,21 @@ class ScaledDemand:
 
     def pmf(self, tail: float = 1e-12) -> FloatArray:
         raise NotImplementedError("a scaled demand model has no distribution over whole units")
+
+
+def classify_model(model: DemandModel) -> tuple[float, float, str]:
+    """ADI, CV² and demand class of a model at its base level (no seasonality).
+
+    ADI is one over the chance of a sale on a day; CV² is the squared
+    coefficient of variation of the size of a sale.
+    """
+    counts = model.counts if isinstance(model, ScaledDemand) else model
+    pmf = counts.pmf(1e-10)
+    sale = 1.0 - float(pmf[0])
+    if sale <= 1e-12:
+        return math.inf, 0.0, demand_class(math.inf, 0.0)
+    sizes = np.arange(pmf.size)
+    mean = float(sizes @ pmf) / sale
+    second = float(sizes**2 @ pmf) / sale
+    adi, cv2 = 1.0 / sale, max(second / mean**2 - 1.0, 0.0)
+    return adi, cv2, demand_class(adi, cv2)

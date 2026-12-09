@@ -10,6 +10,7 @@ from replenishlab.sim.demand import (
     NegativeBinomialDemand,
     ScaledDemand,
     Seasonality,
+    classify_model,
     demand_class,
 )
 from replenishlab.sim.engine import (
@@ -62,6 +63,7 @@ __all__ = [
     "Trajectory",
     "apply_constraints",
     "child_generator",
+    "classify_model",
     "constant_lead_time",
     "default_warmup_days",
     "demand_class",
