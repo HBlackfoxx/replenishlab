@@ -94,8 +94,10 @@ def test_simulator_reproduces_the_generators_former_loop(
     captured: dict[str, object] = {}
     run_history = generator_module._run_history
 
-    def spy(profiles, demand, lead, first_day, warmup_days, rules, opening_stock):  # type: ignore[no-untyped-def]
-        history = run_history(profiles, demand, lead, first_day, warmup_days, rules, opening_stock)
+    def spy(profiles, demand, lead, first_day, warmup_days, rules, opening_stock, **extra):  # type: ignore[no-untyped-def]
+        history = run_history(
+            profiles, demand, lead, first_day, warmup_days, rules, opening_stock, **extra
+        )
         captured.update(
             profiles=profiles,
             demand=demand,
@@ -137,9 +139,9 @@ def test_generated_items_are_valid_simulator_profiles(monkeypatch: pytest.Monkey
     seen: list[object] = []
     run_history = generator_module._run_history
 
-    def spy(profiles, *arguments):  # type: ignore[no-untyped-def]
+    def spy(profiles, *arguments, **extra):  # type: ignore[no-untyped-def]
         seen.extend(profiles)
-        return run_history(profiles, *arguments)
+        return run_history(profiles, *arguments, **extra)
 
     monkeypatch.setattr(generator_module, "_run_history", spy)
     company = generate_company(SynthConfig(n_items=30, history_days=200, seed=4))

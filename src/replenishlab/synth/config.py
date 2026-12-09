@@ -107,6 +107,25 @@ class OutputConfig(_Model):
     stock_snapshots: bool = True
     current_policy: bool = True
     true_demand: bool = True
+    stock_adjustments: bool = False
+
+
+class AnomalyConfig(_Model):
+    """Ways a real company departs from what its tables say. All off by default.
+
+    **Shrinkage**: stock that disappears without a sale (theft, scrap, a count
+    correction). Each item loses a share of its usual stock a few times a
+    year. The losses are written to the truth folder, and to the canonical
+    ``stock_adjustments`` table only when ``outputs.stock_adjustments`` is on.
+
+    **Overrides**: the planner changes the quantity the stated rule asked for,
+    on a share of the orders.
+    """
+
+    shrinkage_events_per_year: float = Field(default=0.0, ge=0.0)
+    shrinkage_fraction: Interval = (0.05, 0.3)
+    override_share: Share = 0.0
+    override_factor: LogInterval = (0.3, 3.0)
 
 
 class SynthConfig(_Model):
@@ -127,6 +146,7 @@ class SynthConfig(_Model):
     constraints: ConstraintConfig = ConstraintConfig()
     policy: PolicyConfig = PolicyConfig()
     outputs: OutputConfig = OutputConfig()
+    anomalies: AnomalyConfig = AnomalyConfig()
 
 
 def load_synth_config(path: Path | None) -> SynthConfig:

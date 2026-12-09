@@ -2,6 +2,7 @@
 #
 #   replenishlab synth --config configs/synth_small.yaml --out .local/data/synth-small
 #   replenishlab validate .local/data/synth-small
+#   replenishlab calibrate .local/data/synth-small
 #
 # Every key is optional; the values below are the defaults. Ranges are
 # [low, high]. The same file and seed always give the same company.
@@ -61,3 +62,10 @@ outputs:                                  # switch off to get a company with poo
   stock_snapshots: true
   current_policy: true
   true_demand: true
+  stock_adjustments: false                # true: shrinkage (below) is written as a table
+
+anomalies:                                # ways a real company departs from its tables
+  shrinkage_events_per_year: 0.0          # stock lost without a sale, per item and year
+  shrinkage_fraction: [0.05, 0.3]         # share of the item's usual stock lost each time
+  override_share: 0.0                     # share of orders the planner changes
+  override_factor: [0.3, 3.0]             # what the planner multiplies the order by

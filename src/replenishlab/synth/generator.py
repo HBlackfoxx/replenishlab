@@ -34,6 +34,7 @@ from replenishlab.sim import (
     Seasonality,
     SimState,
     Streams,
+    demand_class,
     simulate,
 )
 from replenishlab.synth.config import PolicyType, SynthConfig
@@ -46,19 +47,20 @@ TRUTH_DIR = "ground_truth"
 _POLICY_TYPES: tuple[PolicyType, ...] = ("min_max", "reorder_point_fixed_qty", "order_up_to")
 _MIN_MAX, _FIXED_QTY, _ORDER_UP_TO = 0, 1, 2
 
-# Syntetos-Boylan-Croston thresholds (calibration, section 1.3).
-_ADI_THRESHOLD = 1.32
-_CV2_THRESHOLD = 0.49
-
 
 @dataclass
 class SyntheticCompany:
-    """Canonical tables, the truth behind them, and the dataset config to write beside them."""
+    """Canonical tables, the truth behind them, and the dataset config to write beside them.
+
+    ``profiles`` are the true item profiles the history was simulated with. They
+    are not written anywhere; tests compare calibrated profiles with them.
+    """
 
     config: SynthConfig
     tables: dict[str, pd.DataFrame]
     truth: dict[str, pd.DataFrame]
     dataset_config: dict[str, object]
+    profiles: list[ItemProfile]
 
 
 @dataclass
@@ -68,6 +70,7 @@ class _History:
     served: FloatArray
     end_stock: FloatArray
     shortfall: FloatArray
+    stock_change: FloatArray
     order_item: IntArray
     order_qty: FloatArray
     order_day: IntArray
@@ -78,15 +81,22 @@ class _CompanyRules:
     """The company's stated ordering rules, followed exactly.
 
     A controller for the simulator: min/max, reorder point with a fixed
-    quantity, or order-up-to, depending on the item.
+    quantity, or order-up-to, depending on the item. With ``override`` (one
+    factor per item and day) the planner multiplies what the rule asks for.
     """
 
     history_days = 0
 
     def __init__(
-        self, kind: IntArray, trigger: FloatArray, up_to: FloatArray, fixed_qty: FloatArray
+        self,
+        kind: IntArray,
+        trigger: FloatArray,
+        up_to: FloatArray,
+        fixed_qty: FloatArray,
+        override: FloatArray | None = None,
     ) -> None:
         self.kind, self.trigger, self.up_to, self.fixed_qty = kind, trigger, up_to, fixed_qty
+        self.override = override
 
     def reset(self, batch: ItemBatch) -> None:
         """Nothing to prepare: one row per item, in item order."""
@@ -94,7 +104,10 @@ class _CompanyRules:
     def act(self, observation: Observation) -> FloatArray:
         position = observation.position
         wanted = np.where(self.kind == _FIXED_QTY, self.fixed_qty, self.up_to - position)
-        return np.nan_to_num(np.where(position <= self.trigger, wanted, 0.0))
+        order = np.nan_to_num(np.where(position <= self.trigger, wanted, 0.0))
+        if self.override is not None:
+            order = order * self.override[:, observation.day]
+        return order
 
 
 def _run_history(
@@ -105,6 +118,8 @@ def _run_history(
     warmup_days: int,
     rules: _CompanyRules,
     opening_stock: FloatArray,
+    *,
+    stock_adjustment: FloatArray | None = None,
 ) -> _History:
     """Simulate the company from its opening stock, with an empty pipeline."""
     n = len(profiles)
@@ -116,6 +131,7 @@ def _run_history(
         n_items=n,
         n_scenarios=1,
         name="synthetic history",
+        stock_adjustment=stock_adjustment,
     )
     start = SimState(on_hand=opening_stock, backlog=np.zeros(n), pipeline=np.zeros((n, 1)))
     trajectory = simulate(
@@ -127,6 +143,7 @@ def _run_history(
         served=records["sales"],
         end_stock=records["on_hand"],
         shortfall=records["unmet"],
+        stock_change=records["stock_change"],
         order_item=item,
         order_qty=records["order"][item, day],
         order_day=day,
@@ -185,12 +202,6 @@ def _shape(values: FloatArray) -> FloatArray:
     return np.asarray(centred / np.abs(centred).max(), dtype=np.float64)
 
 
-def _demand_class(adi: float, cv2: float) -> str:
-    if adi < _ADI_THRESHOLD:
-        return "smooth" if cv2 < _CV2_THRESHOLD else "erratic"
-    return "intermittent" if cv2 < _CV2_THRESHOLD else "lumpy"
-
-
 def generate_company(config: SynthConfig) -> SyntheticCompany:
     """Generate a company from a config. The same config gives the same company."""
     n = config.n_items
@@ -200,7 +211,8 @@ def generate_company(config: SynthConfig) -> SyntheticCompany:
     dates = pd.date_range(first_day, periods=total_days, freq="D", unit="s")
     calendar = Calendar.from_start(first_day.date(), total_days)
 
-    params_seed, demand_seed, lead_seed = np.random.SeedSequence(config.seed).spawn(3)
+    # The anomaly stream is the fourth child, so switching anomalies on changes nothing else.
+    params_seed, demand_seed, lead_seed, anomaly_seed = np.random.SeedSequence(config.seed).spawn(4)
     rng = np.random.default_rng(params_seed)
 
     # --- Items: money, grouping ------------------------------------------------------
@@ -363,17 +375,38 @@ def generate_company(config: SynthConfig) -> SyntheticCompany:
         )
         for index in range(n)
     ]
+    opening_stock = np.where(
+        kind == _FIXED_QTY, target + np.nan_to_num(fixed_qty), np.nan_to_num(up_to)
+    )
+    anomalies = config.anomalies
+    anomaly_rng = np.random.default_rng(anomaly_seed)
+    shrinkage: FloatArray | None = None
+    if anomalies.shrinkage_events_per_year > 0:
+        happens = anomaly_rng.random((n, total_days)) < anomalies.shrinkage_events_per_year / 365.0
+        share = anomaly_rng.uniform(*anomalies.shrinkage_fraction, (n, total_days))
+        shrinkage = -np.floor(happens * share * opening_stock[:, None] + 0.5)
+    override: FloatArray | None = None
+    if anomalies.override_share > 0:
+        changed = anomaly_rng.random((n, total_days)) < anomalies.override_share
+        low, high = anomalies.override_factor
+        factor = np.exp(anomaly_rng.uniform(math.log(low), math.log(high), (n, total_days)))
+        override = np.where(changed, factor, 1.0)
     company_rules = _CompanyRules(
         kind=kind,
         trigger=np.nan_to_num(reorder_point, nan=np.inf),
         up_to=up_to,
         fixed_qty=fixed_qty,
-    )
-    opening_stock = np.where(
-        kind == _FIXED_QTY, target + np.nan_to_num(fixed_qty), np.nan_to_num(up_to)
+        override=override,
     )
     history = _run_history(
-        profiles, demand, lead, first_day.date(), config.warmup_days, company_rules, opening_stock
+        profiles,
+        demand,
+        lead,
+        first_day.date(),
+        config.warmup_days,
+        company_rules,
+        opening_stock,
+        stock_adjustment=shrinkage,
     )
     served, end_stock, shortfall = history.served, history.end_stock, history.shortfall
 
@@ -454,6 +487,21 @@ def generate_company(config: SynthConfig) -> SyntheticCompany:
             }
         )
 
+    adjustments: pd.DataFrame | None = None
+    if shrinkage is not None:
+        change = history.stock_change[:, window]
+        day_index, item_index = np.nonzero(change.T)
+        adjustments = pd.DataFrame(
+            {
+                "date": window_dates[day_index],
+                "item_id": item_ids[item_index],
+                "quantity": change[item_index, day_index].astype(np.int64),
+                "reason": "shrinkage",
+            }
+        )
+        if config.outputs.stock_adjustments:
+            tables["stock_adjustments"] = adjustments
+
     # --- Ground truth ----------------------------------------------------------------
     true_demand = demand[:, window]
     total_demand = true_demand.sum(axis=1)
@@ -480,7 +528,7 @@ def generate_company(config: SynthConfig) -> SyntheticCompany:
             ),
             "adi": adi,
             "cv2": cv2,
-            "demand_class": [_demand_class(a, c) for a, c in zip(adi, cv2, strict=True)],
+            "demand_class": [demand_class(a, c) for a, c in zip(adi, cv2, strict=True)],
             "lead_time_mean": lead_mean,
             "lead_time_std": lead_std,
             "policy_type": np.array(_POLICY_TYPES, dtype=object)[kind],
@@ -507,6 +555,8 @@ def generate_company(config: SynthConfig) -> SyntheticCompany:
         }
     )
     truth["lead_time_pmf"] = pd.DataFrame(pmf_rows, columns=["item_id", "days", "probability"])
+    if adjustments is not None:
+        truth["stock_adjustments"] = adjustments
     if config.outputs.true_demand:
         day_index, item_index = np.nonzero((true_demand > 0).T)
         truth["true_demand"] = pd.DataFrame(
@@ -527,7 +577,11 @@ def generate_company(config: SynthConfig) -> SyntheticCompany:
         "review_period_days": 1,
     }
     return SyntheticCompany(
-        config=config, tables=tables, truth=truth, dataset_config=dataset_config
+        config=config,
+        tables=tables,
+        truth=truth,
+        dataset_config=dataset_config,
+        profiles=profiles,
     )
 
 

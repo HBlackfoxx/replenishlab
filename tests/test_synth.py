@@ -20,7 +20,7 @@ from replenishlab.synth import (
     load_synth_config,
     write_company,
 )
-from replenishlab.synth.config import OutputConfig
+from replenishlab.synth.config import AnomalyConfig, OutputConfig
 
 SMALL = SynthConfig(n_items=40, history_days=400, seed=7)
 
@@ -292,3 +292,64 @@ def test_constraint_layer_guarantees(case: tuple[float, float, float, float]) ->
         assert quantity == 0
     elif cap == float("inf") and moq == 0:
         assert abs(quantity - raw) <= pack / 2
+
+
+def test_anomalies_are_off_by_default_and_leave_the_rest_untouched() -> None:
+    """Shrinkage and overrides draw from their own random stream: demand, lead times
+    and item parameters of a company do not change when they are switched on."""
+    plain = generate_company(SMALL)
+    leaky = generate_company(
+        SMALL.model_copy(update={"anomalies": AnomalyConfig(shrinkage_events_per_year=8.0)})
+    )
+    assert "stock_adjustments" not in plain.truth
+    assert "stock_adjustments" not in plain.tables
+    pd.testing.assert_frame_equal(plain.tables["items"], leaky.tables["items"])
+    pd.testing.assert_frame_equal(plain.truth["true_demand"], leaky.truth["true_demand"])
+    pd.testing.assert_frame_equal(plain.tables["current_policy"], leaky.tables["current_policy"])
+
+    lost = leaky.truth["stock_adjustments"]
+    assert (lost["quantity"] < 0).all()
+    assert set(lost["reason"]) == {"shrinkage"}
+    # About eight events per item and year, over 400 days and 40 items.
+    assert 200 < len(lost) < 500
+    assert "stock_adjustments" not in leaky.tables  # unrecorded unless asked for
+    assert not plain.tables["stock_snapshots"].equals(leaky.tables["stock_snapshots"])
+
+
+def test_recorded_adjustments_are_a_valid_table(tmp_path: Path) -> None:
+    config = SMALL.model_copy(
+        update={
+            "anomalies": AnomalyConfig(shrinkage_events_per_year=8.0),
+            "outputs": OutputConfig(stock_adjustments=True),
+        }
+    )
+    company = generate_company(config)
+    pd.testing.assert_frame_equal(
+        company.tables["stock_adjustments"], company.truth["stock_adjustments"]
+    )
+    write_company(company, tmp_path)
+    dataset = load_dataset(tmp_path)
+    assert dataset.quality.n_errors == 0
+    assert len(dataset.table("stock_adjustments")) == len(company.tables["stock_adjustments"])
+
+
+def test_overrides_change_the_orders_but_not_the_demand() -> None:
+    plain = generate_company(SMALL)
+    overridden = generate_company(
+        SMALL.model_copy(update={"anomalies": AnomalyConfig(override_share=0.5)})
+    )
+    pd.testing.assert_frame_equal(plain.truth["true_demand"], overridden.truth["true_demand"])
+    assert not plain.tables["purchase_orders"]["quantity_ordered"].equals(
+        overridden.tables["purchase_orders"]["quantity_ordered"]
+    )
+    # The stated rules are the same: it is the planner who departs from them.
+    pd.testing.assert_frame_equal(
+        plain.tables["current_policy"], overridden.tables["current_policy"]
+    )
+
+
+def test_the_true_profiles_are_kept_with_the_company(company: SyntheticCompany) -> None:
+    truth = company.truth["items_truth"].set_index("item_id")
+    assert [profile.item_id for profile in company.profiles] == list(truth.index)
+    for profile in company.profiles[:10]:
+        assert profile.lead_time_mean == pytest.approx(truth.loc[profile.item_id, "lead_time_mean"])
