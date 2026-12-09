@@ -15,6 +15,7 @@ import pytest
 
 from replenishlab.schema import CHECKS, Dataset, Issue, Severity, Verdict, load_dataset
 from tests.builders import (
+    DAYS,
     Tables,
     base_tables,
     day,
@@ -81,11 +82,12 @@ def _drop_column(table: str, column: str) -> Callable[[Tables], None]:
 
 
 def _keep_days(days: int) -> Callable[[Tables], None]:
-    """Shorten the history of item A to its first ``days`` days."""
+    """Make item A a recent item: only its last ``days`` days have records."""
 
     def breakage(tables: Tables) -> None:
+        first = day(DAYS - days)
         tables["demand"] = [
-            row for row in tables["demand"] if row["item_id"] != "A" or row["date"] < day(days)
+            row for row in tables["demand"] if row["item_id"] != "A" or row["date"] >= first
         ]
 
     return breakage
@@ -535,6 +537,20 @@ def test_item_without_demand_is_excluded_without_an_error(tmp_path: Path) -> Non
     assert dataset.quality.n_errors == 0
     assert verdict_of(dataset, "DEAD") is Verdict.EXCLUDED
     assert ("DEAD", "MAIN") not in dataset.usable_items()
+
+
+def test_history_runs_to_the_end_of_the_dataset(tmp_path: Path) -> None:
+    """An item that stops selling keeps its window: the days after are days without demand."""
+    tables = base_tables()
+    tables["demand"] = [
+        row for row in tables["demand"] if row["item_id"] != "A" or row["date"] < day(300)
+    ]
+    dataset = load(tmp_path, tables)
+    (item,) = [item for item in dataset.quality.items if item.item_id == "A"]
+    assert item.history_days == DAYS
+    assert item.last_date == day(DAYS - 1)
+    assert item.zero_share == pytest.approx(100 / DAYS)
+    assert dataset.quality.log.count("DQ-06") == 0
 
 
 def test_snapshot_at_zero_counts_as_a_stockout_day(tmp_path: Path) -> None:

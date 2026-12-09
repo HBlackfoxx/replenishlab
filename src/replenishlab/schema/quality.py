@@ -624,6 +624,9 @@ def run_quality_checks(parsed: dict[str, ParsedTable], log: IssueLog) -> Quality
         .groupby(KEYS, sort=True)
         .agg(first=("date", "min"), last=("date", "max"), demand_days=("sold", "sum"))
     )
+    # An item's history runs from its first record to the last day of the dataset, not to
+    # its own last record: the days after a slow item's last sale are days without demand.
+    stats["last"] = daily["date"].max()
     stats["history_days"] = (stats["last"] - stats["first"]).dt.days + 1
     stats["zero_share"] = 1.0 - stats["demand_days"] / stats["history_days"]
 
