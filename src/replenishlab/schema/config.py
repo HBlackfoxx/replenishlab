@@ -51,10 +51,15 @@ class CostConfig(_Model):
 
 
 class CalibrationConfig(_Model):
-    """Choices of the calibration step (calibration specification)."""
+    """Choices of the calibration step (calibration specification).
+
+    ``assumed_lead_time_days`` is used only when the dataset holds no receipt
+    at all (sales-only data): every item then gets that constant lead time.
+    """
 
     lead_time_outliers: Literal["keep", "cap"] = "keep"
     simulate_yield: bool = False
+    assumed_lead_time_days: int = Field(default=1, ge=0)
     twin_scenarios: int = Field(default=200, ge=20)
     seed: int = Field(default=0, ge=0)
 

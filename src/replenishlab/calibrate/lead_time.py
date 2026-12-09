@@ -195,8 +195,11 @@ def fit_lead_times(
     overall = kaplan_meier(whole_days, is_received)
     default_pool = "the dataset"
     if overall is None:
-        overall = np.asarray(constant_lead_time(1))
-        default_pool = "no receipt in the dataset: one day assumed"
+        assumed = config.assumed_lead_time_days
+        overall = np.asarray(constant_lead_time(assumed))
+        default_pool = (
+            f"no receipt in the dataset: {assumed} day{'' if assumed == 1 else 's'} assumed"
+        )
 
     received_ratio = np.divide(
         orders["quantity_received"].to_numpy(dtype=np.float64, na_value=np.nan),
