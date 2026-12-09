@@ -83,6 +83,17 @@ class CompanyPolicy(Policy):
             chosen["order_qty"].to_numpy(dtype=np.float64, na_value=np.nan),
         )
 
+    def subset(self, index: npt.NDArray[np.int64]) -> CompanyPolicy:
+        chosen = np.asarray(index)
+        kind = [self.policy_type[int(item)] for item in chosen]
+        fixed = self.fixed_quantity[chosen]
+        return CompanyPolicy(
+            kind,
+            np.where(np.isinf(self.trigger[chosen]), np.nan, self.trigger[chosen]),
+            np.where(fixed, np.nan, self.up_to[chosen]),
+            np.where(fixed, self.quantity[chosen], np.nan),
+        )
+
     def _prepare(self, batch: ItemBatch) -> None:
         self._trigger = batch.expand(self.trigger)
         self._up_to = batch.expand(self.up_to)

@@ -18,6 +18,7 @@ import numpy.typing as npt
 from replenishlab.sim import ItemBatch, ItemProfile, Observation
 
 FloatArray = npt.NDArray[np.float64]
+IntArray = npt.NDArray[np.int64]
 BoolArray = npt.NDArray[np.bool_]
 
 
@@ -38,6 +39,44 @@ class Policy(ABC):
     @abstractmethod
     def act(self, observation: Observation) -> FloatArray:
         """Raw order quantity per row."""
+
+    def subset(self, index: IntArray) -> Policy:
+        """The same policy for some of its items, in the given order.
+
+        A policy without parameters of its own per item (a learned network, the
+        analytic newsvendor rule) is returned as it is.
+        """
+        return self
+
+
+class Fallback(Policy):
+    """One policy for most items and another for the items marked in ``use_fallback``.
+
+    Used when a learned policy must not serve an item (it lies outside what the
+    policy was trained on): that item keeps a classical rule.
+    """
+
+    name: ClassVar[str] = "with_fallback"
+
+    def __init__(self, primary: Policy, fallback: Policy, use_fallback: npt.ArrayLike) -> None:
+        self.primary, self.fallback = primary, fallback
+        self.use_fallback = np.asarray(use_fallback, dtype=np.bool_)
+        self.history_days = max(primary.history_days, fallback.history_days)
+
+    def reset(self, batch: ItemBatch) -> None:
+        self.primary.reset(batch)
+        self.fallback.reset(batch)
+        self._rows = self.use_fallback[batch.item_index]
+
+    def act(self, observation: Observation) -> FloatArray:
+        if not self._rows.any():
+            return self.primary.act(observation)
+        return np.where(self._rows, self.fallback.act(observation), self.primary.act(observation))
+
+    def subset(self, index: IntArray) -> Policy:
+        return Fallback(
+            self.primary.subset(index), self.fallback.subset(index), self.use_fallback[index]
+        )
 
 
 @dataclass(frozen=True)
@@ -80,6 +119,15 @@ class TunablePolicy(Policy):
     def parameters(self) -> dict[str, FloatArray]:
         """The policy's parameters by name, as the rule states them."""
         return {name: np.asarray(getattr(self, name)) for name in self.parameter_names}
+
+    def subset(self, index: IntArray) -> Policy:
+        try:
+            theta = self.theta()
+        except ValueError:
+            return self  # parameters at their defaults: nothing per item to select
+        if theta.shape[0] == 1:
+            return self  # one value for all items
+        return type(self).from_theta(theta[np.asarray(index)])
 
 
 def per_item(value: npt.ArrayLike) -> FloatArray:

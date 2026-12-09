@@ -132,6 +132,9 @@ class TablePolicy(Policy):
     def act(self, observation: Observation) -> FloatArray:
         return self._lookup(observation)
 
+    def subset(self, index: npt.NDArray[np.int64]) -> TablePolicy:
+        return TablePolicy([self.tables[int(item)] for item in index], self.name)
+
 
 class PositionTablePolicy(Policy):
     """Order-up-to levels read from one table per item, indexed by the inventory position."""
@@ -151,6 +154,12 @@ class PositionTablePolicy(Policy):
             cell = np.clip(np.rint(position[rows]) - lowest, 0, len(table) - 1).astype(np.int64)
             raw[rows] = table[cell] - position[rows]
         return raw
+
+    def subset(self, index: npt.NDArray[np.int64]) -> PositionTablePolicy:
+        chosen = [int(item) for item in index]
+        return PositionTablePolicy(
+            [self.tables[item] for item in chosen], [self.lowest[item] for item in chosen]
+        )
 
 
 class LostSalesGrid:
@@ -445,6 +454,11 @@ class ProjectedInventoryLevel(Policy):
 
     def act(self, observation: Observation) -> FloatArray:
         return self._level - self._table._lookup(observation)
+
+    def subset(self, index: npt.NDArray[np.int64]) -> ProjectedInventoryLevel:
+        chosen = np.asarray(index)
+        level = self.level if self.level.size == 1 else self.level[chosen]
+        return ProjectedInventoryLevel(self._table.subset(chosen).tables, level)
 
     @classmethod
     def tuning_space(cls, profiles: Sequence[ItemProfile]) -> TuningSpace:

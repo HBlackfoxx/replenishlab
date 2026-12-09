@@ -1,6 +1,6 @@
 """Replenishment policies behind one interface: classical rules, tabular optima, tuning."""
 
-from replenishlab.policies.base import Policy, TunablePolicy, TuningSpace
+from replenishlab.policies.base import Fallback, Policy, TunablePolicy, TuningSpace
 from replenishlab.policies.classical import (
     BaseStock,
     CappedBaseStock,
@@ -22,6 +22,7 @@ from replenishlab.policies.exact import (
     solve_backlog,
     solve_lost_sales,
 )
+from replenishlab.policies.explain import Explanation, explain
 from replenishlab.policies.odoo import OdooPurchaseSuggestion, OdooReorderingRule, odoo_levels
 from replenishlab.policies.tuning import TuneSettings, TuningResult, tune, tune_policy
 
@@ -31,6 +32,8 @@ __all__ = [
     "CompanyPolicy",
     "ConstantOrder",
     "ExactSolution",
+    "Explanation",
+    "Fallback",
     "LostSalesGrid",
     "MinMax",
     "Myopic",
@@ -47,6 +50,7 @@ __all__ = [
     "TuneSettings",
     "TuningResult",
     "TuningSpace",
+    "explain",
     "odoo_levels",
     "optimal_policy",
     "solve_backlog",
