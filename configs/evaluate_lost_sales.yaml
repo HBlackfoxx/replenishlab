@@ -1,0 +1,35 @@
+# Compare policies on the 32 items of the classic lost-sales test bed.
+#
+#   replenishlab evaluate --config configs/evaluate_lost_sales.yaml
+#
+# Classical policies are tuned on one set of scenarios; every policy is then run
+# on another set, the same for all. Takes about a minute without trained policies.
+# Every key except `items` is optional; the values below are the defaults.
+
+name: lost-sales-testbed
+seed: 0
+
+items:
+  suite: lost_sales_testbed   # or known_optimum, fixed_cost; or `profiles: path/to/profiles.json`
+                              # as written by `replenishlab calibrate`
+
+# Trained policy files of one learned method, one per training run. The protocol
+# asks for at least five runs (different seeds) before a claim is made:
+#
+#   replenishlab train --config configs/train_lost_sales.yaml --seed 1 --out runs/seed-1
+#
+# learned:
+#   - runs/seed-1/policy.pt
+#   - runs/seed-2/policy.pt
+
+# policies: [newsvendor, base_stock, capped_base_stock, odoo_rule]
+#                             # default: these four, plus min_max when an item has a fixed
+#                             # order cost or a minimum order quantity. Also available:
+#                             # reorder_point_fixed_qty, odoo_suggest, odoo_rule_default,
+#                             # odoo_suggest_default
+scenarios: 32                 # test scenarios per item
+horizon_days: 365             # measured days per scenario
+tune_scenarios: 16            # scenarios the classical policies are tuned on
+tune_horizon_days: 365
+stress: true                  # run the stress suite (demand shifts, longer lead times, outage)
+resamples: 1000               # bootstrap resamples behind every confidence interval

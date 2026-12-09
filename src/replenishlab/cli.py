@@ -1,4 +1,7 @@
-"""Command line: ``validate``, ``synth``, ``calibrate`` and ``train`` (FR-CLI-01 to FR-CLI-04)."""
+"""Command line: ``validate``, ``synth``, ``calibrate``, ``train``, ``evaluate`` and ``backtest``.
+
+Requirements FR-CLI-01 to FR-CLI-06.
+"""
 
 from __future__ import annotations
 
@@ -11,12 +14,23 @@ from typing import Annotated
 import typer
 
 from replenishlab import __version__
+from replenishlab.adapters import AdapterError, read_source, write_conversion
+from replenishlab.adapters import convert as convert_online_retail
 from replenishlab.calibrate import (
     CalibrationError,
     validate_twin,
     write_calibration,
 )
 from replenishlab.calibrate import calibrate as run_calibration
+from replenishlab.evaluate import (
+    EvaluationError,
+    Study,
+    StudyConfig,
+    load_evaluate_config,
+    run_backtest,
+    run_evaluation,
+    write_report,
+)
 from replenishlab.schema import (
     ConfigError,
     DatasetError,
@@ -269,6 +283,200 @@ def train(
     typer.echo(f"  trained in {result.seconds:.0f} s on {result.device}")
     typer.echo(f"  policy: {policy_path}")
     typer.echo(f"  report: {report_path}")
+
+
+def _needs_torch(error: ImportError) -> typer.Exit:
+    typer.echo(
+        f"Error: reading a trained policy needs PyTorch ({error}). Install the 'train' "
+        'extra: pip install -e ".[train]"',
+        err=True,
+    )
+    return typer.Exit(2)
+
+
+def _echo_headline(study: Study) -> None:
+    rows = sorted(
+        (float(outcome.cost.mean(axis=1).sum()), outcome.label)
+        for outcome in study.outcomes.values()
+    )
+    for cost, label in rows:
+        typer.echo(f"  {cost:14,.2f} per day  {label}")
+
+
+@app.command()
+def evaluate(
+    config: Annotated[Path, typer.Option("--config", help="Evaluation config (YAML).")],
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="Folder for the report. Default: .local/runs/<name>/evaluate."),
+    ] = None,
+    seed: Annotated[
+        int | None, typer.Option("--seed", min=0, help="Override the seed of the config.")
+    ] = None,
+) -> None:
+    """Compare policies on the items a config names and write the evaluation report.
+
+    Classical policies are tuned on one set of scenarios and every policy is
+    then run on another, the same for all. Exit code 2: the config or a policy
+    file cannot be used.
+    """
+    try:
+        settings = load_evaluate_config(config)
+    except ConfigError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(2) from error
+    if seed is not None:
+        settings = settings.model_copy(update={"seed": seed})
+    try:
+        study, context = run_evaluation(settings, progress=typer.echo)
+    except ImportError as error:
+        raise _needs_torch(error) from error
+    except (EvaluationError, OSError, ValueError) as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(2) from error
+
+    out_dir = out if out is not None else DEFAULT_RUNS_DIR / settings.name / "evaluate"
+    markdown_path, json_path = write_report(study, context, out_dir)
+    typer.echo(f"Evaluation {settings.name}: {study.n_items} items, seed {settings.seed}")
+    _echo_headline(study)
+    typer.echo(f"  report: {markdown_path}")
+    typer.echo(f"          {json_path}")
+
+
+@app.command()
+def backtest(
+    data_dir: Annotated[
+        Path, typer.Argument(help="Folder with the canonical tables (CSV or Parquet).")
+    ],
+    out: Annotated[
+        Path | None,
+        typer.Option(
+            "--out", help="Folder for every report. Default: .local/runs/<dataset>/backtest."
+        ),
+    ] = None,
+    policy: Annotated[
+        list[Path] | None,
+        typer.Option(
+            "--policy",
+            help="A trained policy file to include. Repeat for several training runs.",
+        ),
+    ] = None,
+    seed: Annotated[int, typer.Option("--seed", min=0, help="Seed of the scenarios.")] = 0,
+    scenarios: Annotated[
+        int, typer.Option("--scenarios", min=2, help="Test scenarios per item.")
+    ] = 32,
+    horizon_days: Annotated[
+        int, typer.Option("--horizon-days", min=30, help="Days per scenario.")
+    ] = 365,
+    stress: Annotated[
+        bool, typer.Option("--stress/--no-stress", help="Run the stress suite.")
+    ] = True,
+) -> None:
+    """From a data folder to the full report: validate, calibrate, evaluate, replay history.
+
+    Writes the data-quality report, the item profiles and calibration report,
+    and the evaluation report. Exit code 0: reports written and no twin check
+    failed. 1: reports written, but a twin check failed. 2: the data or a
+    policy file cannot be used.
+    """
+    try:
+        dataset = load_dataset(data_dir)
+    except DatasetError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(2) from error
+    out_dir = out if out is not None else DEFAULT_RUNS_DIR / dataset.name / "backtest"
+    quality_path, _ = write_reports(dataset.quality, out_dir)
+    typer.echo(f"Dataset {dataset.name}: {dataset.quality.status_line()}")
+    if dataset.quality.exit_code == 2:
+        typer.echo(f"  report: {quality_path}")
+        raise typer.Exit(2)
+
+    settings = StudyConfig(
+        name=dataset.name,
+        seed=seed,
+        scenarios=scenarios,
+        horizon_days=horizon_days,
+        stress=stress,
+    )
+    try:
+        result = run_backtest(dataset, settings, learned=policy or (), progress=typer.echo)
+    except ImportError as error:
+        raise _needs_torch(error) from error
+    except (CalibrationError, EvaluationError) as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(2) from error
+
+    calibration_path, _, profiles_path = write_calibration(result.calibration, result.twin, out_dir)
+    markdown_path, json_path = write_report(result.study, result.context, out_dir)
+    typer.echo(f"  {len(result.calibration.items)} items calibrated; {result.twin.status_line()}")
+    _echo_headline(result.study)
+    typer.echo(f"  data quality: {quality_path}")
+    typer.echo(f"  calibration:  {calibration_path}")
+    typer.echo(f"  profiles:     {profiles_path}")
+    typer.echo(f"  evaluation:   {markdown_path}")
+    typer.echo(f"                {json_path}")
+    raise typer.Exit(1 if result.twin.status == "failed" else 0)
+
+
+class PublicDataset(StrEnum):
+    uci_online_retail = "uci-online-retail"
+
+
+@app.command()
+def convert(
+    source: Annotated[PublicDataset, typer.Argument(help="Which public dataset the file is.")],
+    file: Annotated[Path, typer.Argument(help="The file you obtained (.xlsx or .csv).")],
+    out: Annotated[Path, typer.Option("--out", help="Folder to write the canonical tables to.")],
+    name: Annotated[
+        str | None, typer.Option("--name", help="Dataset name. Default: the source's name.")
+    ] = None,
+    gross_margin: Annotated[
+        float,
+        typer.Option(
+            "--gross-margin",
+            min=0.0,
+            max=0.99,
+            help="Assumed share of the selling price that is margin (the file has no cost).",
+        ),
+    ] = 0.4,
+    lead_time_days: Annotated[
+        int,
+        typer.Option(
+            "--lead-time-days", min=0, help="Assumed lead time (the file has no purchase orders)."
+        ),
+    ] = 7,
+    min_days_sold: Annotated[
+        int, typer.Option("--min-days-sold", min=1, help="Drop items sold on fewer days.")
+    ] = 30,
+    top: Annotated[
+        int | None, typer.Option("--top", min=1, help="Keep only the N items with most revenue.")
+    ] = None,
+    day_first: Annotated[
+        bool, typer.Option("--day-first", help="Read 01/12/2010 as the first of December.")
+    ] = False,
+) -> None:
+    """Convert a public dataset you have obtained into the canonical tables.
+
+    Nothing is downloaded. What the source lacks is assumed, and every
+    assumption is written to CONVERSION.md next to the tables.
+    """
+    try:
+        conversion = convert_online_retail(
+            read_source(file),
+            name=name if name is not None else source.value,
+            gross_margin=gross_margin,
+            lead_time_days=lead_time_days,
+            min_days_sold=min_days_sold,
+            top=top,
+            day_first=day_first,
+        )
+    except AdapterError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(2) from error
+    write_conversion(conversion, out)
+    typer.echo(f"Converted {file} to {out}")
+    for note in conversion.notes:
+        typer.echo(f"  {note}")
 
 
 if __name__ == "__main__":
