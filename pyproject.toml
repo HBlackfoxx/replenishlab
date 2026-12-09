@@ -29,6 +29,15 @@ dev = [
     "types-pyyaml>=6.0",
 ]
 
+# Training: the differentiable simulator, the Gymnasium environment and the
+# reinforcement-learning agents. On Windows the PyTorch wheel on PyPI is for the
+# processor only; install a CUDA build from the PyTorch index to use a graphics card.
+train = [
+    "gymnasium>=1.1",
+    "stable-baselines3>=2.9",
+    "torch>=2.11",
+]
+
 [project.scripts]
 replenishlab = "replenishlab.cli:app"
 
@@ -64,3 +73,5 @@ python_version = "3.12"
 strict = true
 files = ["src", "tests", "scripts", "examples"]
 plugins = ["pydantic.mypy"]
+# PyTorch leaves a few of its own functions without type hints (Tensor.backward).
+untyped_calls_exclude = ["torch"]
