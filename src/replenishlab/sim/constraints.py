@@ -18,7 +18,11 @@ FloatArray = npt.NDArray[np.float64]
 RoundingMode = Literal["nearest", "up", "down"]
 
 _TOLERANCE = 1e-9
-"""Slack when deciding whether a quantity already is a whole number of packs."""
+"""Slack, in packs, when deciding whether a quantity is a whole number of packs.
+
+Limits are met up to this slack: a maximum of 0.3 with packs of 0.1 allows
+three packs, although 0.3 / 0.1 is slightly less than 3 in floating point.
+"""
 
 
 def apply_constraints(
@@ -68,10 +72,15 @@ def apply_constraints(
 def violates_constraints(
     quantity: FloatArray, pack_size: FloatArray, moq: FloatArray, max_order_qty: FloatArray
 ) -> npt.NDArray[np.bool_]:
-    """True where an order breaks a hard constraint. Used by tests and evaluation."""
+    """True where an order breaks a hard constraint. Used by tests and evaluation.
+
+    Limits are compared with the slack the layer itself uses: a maximum of
+    1.9999999999999 with packs of 2 is a maximum of one pack, not of none.
+    """
     packs = quantity / pack_size
     not_multiple = np.abs(packs - np.round(packs)) > 1e-6
     ordered = quantity > 0
+    slack = 2 * _TOLERANCE * pack_size
     return (quantity < 0) | (
-        ordered & (not_multiple | (quantity < moq) | (quantity > max_order_qty))
+        ordered & (not_multiple | (quantity < moq - slack) | (quantity > max_order_qty + slack))
     )

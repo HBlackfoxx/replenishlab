@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from replenishlab.schema import ConfigError, Verdict, load_dataset
@@ -269,16 +269,25 @@ def _constraint_cases(draw: st.DrawFn) -> tuple[float, float, float, float]:
 
 @settings(max_examples=500, deadline=None)
 @given(_constraint_cases())
+# A maximum one rounding error below three packs is a maximum of three packs.
+@example((3.0, 1.0, 0.0, 2.999999999999943))
 def test_constraint_layer_guarantees(case: tuple[float, float, float, float]) -> None:
-    """Success criterion S4: zero, or a pack multiple between the MOQ and the maximum."""
+    """Success criterion S4: zero, or a pack multiple between the MOQ and the maximum.
+
+    Limits are met up to the slack the layer uses to recognise a whole number
+    of packs (a billionth of a pack), so that a limit of 0.3 with packs of 0.1
+    allows three packs although 0.3 / 0.1 is slightly less than 3 in floating
+    point.
+    """
     raw, pack, moq, cap = case
     (quantity,) = apply_constraints(
         np.array([raw]), np.array([pack]), np.array([moq]), np.array([cap])
     )
+    slack = 2e-9 * pack
     assert quantity >= 0
     assert quantity % pack == 0
     if quantity > 0:
-        assert moq <= quantity <= cap
+        assert moq - slack <= quantity <= cap + slack
     if raw <= 0:
         assert quantity == 0
     elif cap == float("inf") and moq == 0:

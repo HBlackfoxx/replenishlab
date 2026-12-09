@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 from replenishlab.sim import apply_constraints, violates_constraints
@@ -70,6 +70,9 @@ def test_a_proposal_that_is_not_a_number_orders_nothing(raw: float) -> None:
     rounding=st.sampled_from(["nearest", "up", "down"]),
     threshold=st.floats(0, 1),
 )
+# A maximum one rounding error below a whole pack counts as that pack.
+@example(raw=1.0, pack=2.0, moq=0.0, cap=1.9999999999998863, rounding="nearest", threshold=0.0)
+@example(raw=2.0, pack=2.0, moq=2.0000000000001, cap=10.0, rounding="nearest", threshold=0.5)
 def test_guarantees_hold_for_arbitrary_inputs(
     raw: float, pack: float, moq: float, cap: float, rounding: str, threshold: float
 ) -> None:
