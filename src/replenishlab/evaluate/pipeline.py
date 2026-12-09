@@ -1,0 +1,431 @@
+"""From a config, or from a folder of tables, to an evaluation (FR-CLI-05, FR-CLI-06).
+
+``run_evaluation`` serves the ``evaluate`` command: items from a reference
+suite or a profiles file, classical policies tuned on them, and optionally
+trained policy files.
+
+``run_backtest`` serves the ``backtest`` command: validate, calibrate, check
+the simulator against the recorded history, evaluate, and replay the recorded
+history, in one call.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+import pandas as pd
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+
+from replenishlab.calibrate import (
+    Calibration,
+    TwinReport,
+    calibrate,
+    history_replays,
+    load_profiles,
+    validate_twin,
+)
+from replenishlab.evaluate.harness import backtest
+from replenishlab.evaluate.report import ReportContext
+from replenishlab.evaluate.study import Study, StudyConfig, run_study
+from replenishlab.evaluate.suites import SUITES
+from replenishlab.policies import CompanyPolicy, Fallback, Newsvendor, Policy, explain
+from replenishlab.schema import ConfigError, Dataset, Verdict
+from replenishlab.schema.config import format_validation_error, read_yaml_mapping
+from replenishlab.sim import ItemBatch, ItemProfile, Simulation
+
+BoolArray = npt.NDArray[np.bool_]
+
+EXPLAINED_ITEMS = 5
+EXPLAIN_AFTER_DAYS = 60
+HISTORY_GAP = 1.5
+"""A replay that costs this many times the simulation, or its inverse, goes to the limits."""
+
+
+class EvaluationError(ValueError):
+    """An evaluation that cannot run: a policy file that cannot be read, for instance."""
+
+
+class ItemSource(BaseModel):
+    """Which items to evaluate on: a reference suite, or a profiles file from ``calibrate``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    suite: str | None = None
+    profiles: Path | None = None
+
+    @model_validator(mode="after")
+    def _exactly_one_source(self) -> ItemSource:
+        if (self.suite is None) == (self.profiles is None):
+            raise ValueError("give exactly one of items.suite, items.profiles")
+        if self.suite is not None and self.suite not in SUITES:
+            raise ValueError(f"unknown suite {self.suite!r}; known: {', '.join(SUITES)}")
+        return self
+
+
+class EvaluateConfig(StudyConfig):
+    """The config file of ``replenishlab evaluate``.
+
+    ``learned`` lists policy files of one learned method, one per training
+    run (the protocol asks for at least five before a claim is made).
+    """
+
+    items: ItemSource
+    learned: tuple[Path, ...] = ()
+
+    def study(self) -> StudyConfig:
+        return StudyConfig(**self.model_dump(exclude={"items", "learned"}))
+
+
+def load_evaluate_config(path: Path) -> EvaluateConfig:
+    try:
+        return EvaluateConfig.model_validate(read_yaml_mapping(path))
+    except ValidationError as error:
+        raise ConfigError(format_validation_error(error, str(path))) from error
+
+
+@dataclass
+class LearnedSet:
+    """Trained policies read from files, and which items they must not serve."""
+
+    policies: list[Policy] = field(default_factory=list)
+    outside: BoolArray | None = None
+    training: list[dict[str, Any]] = field(default_factory=list)
+
+
+def load_learned(paths: Sequence[Path], profiles: Sequence[ItemProfile]) -> LearnedSet:
+    """Read policy files and check each item against what the policies were trained on.
+
+    An item is outside the range as soon as one of the policies says so.
+    Needs PyTorch; raises ImportError without it.
+    """
+    if not paths:
+        return LearnedSet()
+    from replenishlab.learn import ArtifactError, check_policy_range, load_policy
+
+    learned = LearnedSet(outside=np.zeros(len(profiles), dtype=np.bool_))
+    assert learned.outside is not None
+    for path in paths:
+        try:
+            policy = load_policy(path)
+        except ArtifactError as error:
+            raise EvaluationError(str(error)) from error
+        learned.policies.append(policy)
+        learned.outside |= np.asarray(
+            [not check.in_range for check in check_policy_range(policy, profiles)], dtype=np.bool_
+        )
+        learned.training.append(
+            {
+                "policy": str(path),
+                "item_days": int(policy.metadata.get("item_days", 0)),
+                "seconds": float(policy.metadata.get("seconds", 0.0)),
+            }
+        )
+    return learned
+
+
+def run_evaluation(
+    config: EvaluateConfig, *, progress: Callable[[str], None] | None = None
+) -> tuple[Study, ReportContext]:
+    """Evaluate on the items a config names."""
+    if config.items.suite is not None:
+        profiles = SUITES[config.items.suite]()
+        source = f"the reference suite `{config.items.suite}`"
+    else:
+        assert config.items.profiles is not None
+        profiles = load_profiles(config.items.profiles)
+        source = f"the profiles file `{config.items.profiles}`"
+    learned = load_learned(config.learned, profiles)
+    study = run_study(
+        profiles,
+        config.study(),
+        learned=learned.policies,
+        outside_range=learned.outside,
+        progress=progress,
+    )
+    return study, ReportContext(source=source, training=learned.training)
+
+
+# --------------------------------------------------------------------------------------
+# The one-command backtest
+# --------------------------------------------------------------------------------------
+
+
+@dataclass
+class Backtest:
+    """What ``run_backtest`` produced, ready to be written."""
+
+    calibration: Calibration
+    twin: TwinReport
+    study: Study
+    context: ReportContext
+
+
+def company_rule(
+    dataset: Dataset, profiles: Sequence[ItemProfile]
+) -> tuple[Policy | None, BoolArray]:
+    """The company's stated rule for these items, and which of them have one.
+
+    An item without a stated rule follows the analytic newsvendor rule inside
+    the returned policy, so that the policy covers every item. None when no
+    item has a stated rule.
+    """
+    stated = np.zeros(len(profiles), dtype=np.bool_)
+    if "current_policy" not in dataset.tables:
+        return None, stated
+    table = dataset.table("current_policy")
+    stated = np.asarray(CompanyPolicy.stated(table, profiles), dtype=np.bool_)
+    if not stated.any():
+        return None, stated
+    known = CompanyPolicy.from_table(
+        table, [profile for profile, has in zip(profiles, stated, strict=True) if has]
+    )
+    if stated.all():
+        return known, stated
+    position = np.maximum(np.cumsum(stated) - 1, 0)
+    fixed = known.fixed_quantity[position]
+    trigger = known.trigger[position]
+    complete = CompanyPolicy(
+        [
+            known.policy_type[int(position[item])] if stated[item] else "order_up_to"
+            for item in range(len(profiles))
+        ],
+        np.where(stated & np.isfinite(trigger), trigger, np.nan),
+        np.where(stated, np.where(fixed, np.nan, known.up_to[position]), 0.0),
+        np.where(stated & fixed, known.quantity[position], np.nan),
+    )
+    return Fallback(complete, Newsvendor(), ~stated), stated
+
+
+def recommended_policy(study: Study) -> str:
+    """The policy a report explains: the learned one, else the cheapest classical one."""
+    if "learned" in study.outcomes:
+        return "learned"
+    names = study.classical()
+    costs = [float(study.outcomes[name].cost.mean(axis=1).sum()) for name in names]
+    return names[int(np.argmin(costs))]
+
+
+def _item_index(study: Study, profiles: Sequence[ItemProfile]) -> npt.NDArray[np.int64]:
+    position = {(p.item_id, p.location_id): row for row, p in enumerate(study.profiles)}
+    return np.asarray([position[p.item_id, p.location_id] for p in profiles], dtype=np.int64)
+
+
+def replay_history(study: Study, calibration: Calibration, seed: int) -> pd.DataFrame | None:
+    """Every policy of a study against the recorded history, under both demand brackets.
+
+    One row per policy and bracket: summed cost per day, fill rate in units,
+    summed average stock, and what the simulation gave for the same items
+    (``simulated_cost_per_day``). The "filled" bracket is left out when no
+    stockout day is known. None when no item has enough history to replay.
+    """
+
+    def factory(name: str) -> Callable[[Sequence[ItemProfile]], Policy]:
+        policy = study.policy(name)
+        return lambda profiles: policy.subset(_item_index(study, profiles))
+
+    factories = {name: factory(name) for name in study.outcomes}
+    position = {(p.item_id, p.location_id): row for row, p in enumerate(study.profiles)}
+    rows: list[dict[str, Any]] = []
+    brackets = [("recorded", False)]
+    if calibration.censored.any():
+        brackets.append(("filled", True))
+    for bracket, fill in brackets:
+        replays = history_replays(calibration, seed=seed, fill_censored=fill)
+        if not replays:
+            return None
+        frame = backtest(factories, replays)
+        for name, outcome in study.outcomes.items():
+            part = frame[frame["policy"] == name]
+            demand = float(part["demand"].sum())
+            replayed = np.asarray(
+                [position[key] for key in zip(part["item_id"], part["location_id"], strict=True)],
+                dtype=np.int64,
+            )
+            rows.append(
+                {
+                    "policy": name,
+                    "label": outcome.label,
+                    "demand": bracket,
+                    "items": len(part),
+                    "cost_per_day": float(part["cost_per_day"].sum()),
+                    "simulated_cost_per_day": float(outcome.cost[replayed].mean(axis=1).sum()),
+                    "fill_rate": float(part["sales"].sum()) / demand if demand > 0 else None,
+                    "average_stock": float(part["average_stock"].sum()),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+def history_gap(history: pd.DataFrame | None) -> float | None:
+    """Cost on the recorded history over simulated cost, median over the policies.
+
+    The company's own rule is left out: on recorded sales it cannot lose a
+    sale, so its replay cost is low by construction.
+    """
+    if history is None or history.empty:
+        return None
+    rows = history[(history["demand"] == "recorded") & (history["policy"] != "company")]
+    rows = rows[rows["simulated_cost_per_day"] > 0]
+    if rows.empty:
+        return None
+    return float((rows["cost_per_day"] / rows["simulated_cost_per_day"]).median())
+
+
+def sample_explanations(
+    study: Study, calibration: Calibration, seed: int, company: bool
+) -> tuple[str, list[str]]:
+    """A few recommendations of the recommended policy, each with its sentence.
+
+    The policy runs the recorded history of the largest replay window for
+    ``EXPLAIN_AFTER_DAYS`` days, and the state it has reached then is the one
+    explained. Returns a note saying so and the sentences.
+    """
+    replays = history_replays(calibration, seed=seed)
+    if not replays:
+        return "", []
+    replay = max(replays, key=lambda candidate: len(candidate.profiles))
+    index = _item_index(study, replay.profiles)
+    name = recommended_policy(study)
+    policy = study.policy(name).subset(index)
+    batch = ItemBatch.from_profiles(replay.profiles)
+    simulation = Simulation(
+        batch, replay.streams, history_days=policy.history_days, start=replay.start
+    )
+    policy.reset(batch)
+    for _ in range(min(EXPLAIN_AFTER_DAYS, replay.streams.n_days - 1)):
+        simulation.advance(policy.act(simulation.observe()))
+    observation = simulation.observe()
+    reviewing = np.nonzero(observation.reviewing)[0][:EXPLAINED_ITEMS]
+    reference = study.policy("company").subset(index) if company and name != "company" else None
+    explanations = explain(
+        policy,
+        observation,
+        rows=[int(row) for row in reviewing],
+        reference=reference,
+        reference_name="The company's stated rule"
+        if reference is not None
+        else None
+        if name == "newsvendor"
+        else "The newsvendor rule",
+    )
+    day = replay.streams.start_date + pd.Timedelta(days=simulation.day).to_pytimedelta()
+    note = (
+        f"Recommendations of **{study.outcomes[name].label}** on {day.isoformat()}, in the "
+        f"state it reaches after running the recorded history for {simulation.day} days, "
+        "with the sentence that goes with each."
+    )
+    return note, [f"**{e.item_id}**: {e.text}" for e in explanations]
+
+
+def run_backtest(
+    dataset: Dataset,
+    config: StudyConfig,
+    *,
+    learned: Sequence[Path] = (),
+    progress: Callable[[str], None] | None = None,
+) -> Backtest:
+    """Calibrate a dataset, validate the twin, evaluate, and replay the recorded history.
+
+    Raises ``CalibrationError`` when the data cannot be calibrated and
+    ``EvaluationError`` when a policy file cannot be used.
+    """
+    say = progress or (lambda message: None)
+    say("calibrating ...")
+    calibration = calibrate(dataset)
+    say("checking the simulator against the recorded history ...")
+    twin = validate_twin(calibration, dataset)
+    profiles = calibration.profiles
+    policies = load_learned(learned, profiles)
+    company, stated = company_rule(dataset, profiles)
+    study = run_study(
+        profiles,
+        config,
+        learned=policies.policies,
+        outside_range=policies.outside,
+        company=company,
+        classes=[item.demand.demand_class for item in calibration.items],
+        progress=progress,
+    )
+    say("replaying the recorded history ...")
+    history = replay_history(study, calibration, config.seed)
+    note, sentences = sample_explanations(study, calibration, config.seed, company is not None)
+
+    quality = dataset.quality
+    counts = quality.verdict_counts
+    series = calibration.series
+    censored = float(calibration.censored[series.active].mean()) if series.active.any() else 0.0
+    limits = [
+        f"The item profiles are estimates from {series.n_days} days of history. Their "
+        "uncertainty is not carried into the intervals above, which reflect the randomness "
+        "of the scenarios only.",
+        f"On {censored:.1%} of the item-days the shelf was empty or flagged as such: demand "
+        "there is estimated by the censoring correction, not observed."
+        if calibration.censored.any()
+        else "The data has no stockout flag and no stock level: a day on which an item was out "
+        "of stock cannot be told from a day without demand. Recorded sales were taken as "
+        "demand, which understates it.",
+    ]
+    gap = history_gap(history)
+    if gap is not None and not 1.0 / HISTORY_GAP <= gap <= HISTORY_GAP:
+        limits.insert(
+            0,
+            f"On the recorded history the policies cost {gap:.1f} times what the simulation "
+            "gives for the same items. The fitted demand models miss something that was in "
+            "the real demand (a trend, a season seen only once, runs of busy days): "
+            + (
+                "the simulated costs are too low, and the ranking of the policies may not hold."
+                if gap > 1
+                else "the simulated costs are too high, and the ranking of the policies may "
+                "not hold."
+            ),
+        )
+    if twin.status != "validated":
+        limits.append(
+            f"The simulator is {twin.status} against the recorded history. "
+            + (
+                "A check failed: treat every figure here as indicative only."
+                if twin.status == "failed"
+                else "The checks that could not run need stock snapshots (level 1) and the "
+                "company's stated rule (level 2)."
+            )
+        )
+    if calibration.lead_times.receipts == 0:
+        days = dataset.config.calibration.assumed_lead_time_days
+        limits.append(
+            f"The data holds no received purchase order: a lead time of {days} "
+            f"day{'' if days == 1 else 's'} is assumed for every item. Every cost here depends "
+            "on that assumption."
+        )
+    if company is not None and not stated.all():
+        limits.append(
+            f"{int((~stated).sum())} of {len(profiles)} items have no stated rule. In the "
+            "row of the company's rule they follow the analytic newsvendor rule."
+        )
+    context = ReportContext(
+        source=f"the dataset `{dataset.name}`",
+        quality=[
+            f"Data quality: {quality.status_line()}",
+            f"Findings: {quality.n_errors} error, {quality.n_warnings} warning, "
+            f"{quality.n_infos} info. Items: {counts[Verdict.USABLE]} usable, "
+            f"{counts[Verdict.WARNINGS]} usable with warnings, {counts[Verdict.EXCLUDED]} "
+            f"excluded; {len(profiles)} calibrated.",
+        ],
+        twin=twin.status_line(),
+        twin_messages=[
+            check.message
+            for check in (twin.dynamics, twin.policy)
+            if check is not None and check.message
+        ]
+        + list(twin.notes),
+        history=history,
+        explanations=sentences,
+        explanations_note=note,
+        training=policies.training,
+        limits=limits,
+    )
+    return Backtest(calibration=calibration, twin=twin, study=study, context=context)

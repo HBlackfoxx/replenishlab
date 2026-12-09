@@ -220,7 +220,7 @@ def backtest(
     it for a list of items, because items are replayed in groups that share a
     first day. Returns one row per item and policy: days replayed, days whose
     demand may have been higher than recorded, cost per day, fill rate,
-    average stock, orders per month and units not served.
+    average stock, orders per month, and units not served, demanded and sold.
 
     One history is one scenario: the differences between policies carry no
     confidence interval here. On stockout days the recorded demand is a lower
@@ -248,6 +248,8 @@ def backtest(
                         "average_stock": run.average_stock,
                         "orders_per_month": run.orders_per_month,
                         "unmet": run.unmet,
+                        "demand": run.demand,
+                        "sales": run.sales,
                     }
                 )
             )
