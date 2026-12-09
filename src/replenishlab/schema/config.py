@@ -1,0 +1,96 @@
+"""The dataset config file ``replenishlab.yaml`` (data schema, section 4).
+
+It holds the parameters no ERP table contains: currency, cost assumptions and
+the review period. Unknown keys are rejected so that a typo fails at once.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Literal, Self
+
+import yaml
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+
+CONFIG_FILE_NAME = "replenishlab.yaml"
+
+
+class ConfigError(ValueError):
+    """A config file that cannot be read or does not match its model."""
+
+
+class _Model(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class DatasetInfo(_Model):
+    name: str | None = None
+    currency: str = "EUR"
+
+
+class ShortageConfig(_Model):
+    """How the cost of not serving a unit is set (calibration, section 3)."""
+
+    mode: Literal["lost_sales", "backlog"] = "lost_sales"
+    method: Literal["margin", "service_level", "explicit"] = "margin"
+    goodwill_factor: float = Field(default=0.0, ge=0.0)
+    target_service_level: float = Field(default=0.95, gt=0.0, lt=1.0)
+    explicit_cost: float | None = Field(default=None, ge=0.0)
+
+    @model_validator(mode="after")
+    def _explicit_needs_a_cost(self) -> Self:
+        if self.method == "explicit" and self.explicit_cost is None:
+            raise ValueError("shortage.method is 'explicit' but shortage.explicit_cost is not set")
+        return self
+
+
+class CostConfig(_Model):
+    holding_rate_per_year: float = Field(default=0.25, ge=0.0)
+    fixed_order_cost: float = Field(default=0.0, ge=0.0)
+    shortage: ShortageConfig = ShortageConfig()
+
+
+class DatasetConfig(_Model):
+    dataset: DatasetInfo = DatasetInfo()
+    costs: CostConfig = CostConfig()
+    review_period_days: int = Field(default=1, ge=1)
+
+
+def format_validation_error(error: ValidationError, source: str) -> str:
+    """One readable line per problem, naming the key that is wrong."""
+    lines = [f"{source}: {error.error_count()} problem(s)"]
+    for problem in error.errors():
+        where = ".".join(str(part) for part in problem["loc"]) or "(top level)"
+        lines.append(f"  {where}: {problem['msg']}")
+    return "\n".join(lines)
+
+
+def read_yaml_mapping(path: Path) -> dict[str, object]:
+    """Read a YAML file whose top level must be a mapping (or empty)."""
+    try:
+        with path.open(encoding="utf-8") as handle:
+            content = yaml.safe_load(handle)
+    except OSError as error:
+        raise ConfigError(f"{path}: cannot read file ({error})") from error
+    except yaml.YAMLError as error:
+        raise ConfigError(f"{path}: not valid YAML ({error})") from error
+    if content is None:
+        return {}
+    if not isinstance(content, dict):
+        raise ConfigError(f"{path}: the top level must be a mapping of keys to values")
+    return {str(key): value for key, value in content.items()}
+
+
+def load_dataset_config(data_dir: Path) -> tuple[DatasetConfig, Path | None]:
+    """Load ``replenishlab.yaml`` from a data folder.
+
+    Returns the config and the file it came from; the file is None when the
+    folder has no config and the documented defaults were used.
+    """
+    path = data_dir / CONFIG_FILE_NAME
+    if not path.is_file():
+        return DatasetConfig(), None
+    try:
+        return DatasetConfig.model_validate(read_yaml_mapping(path)), path
+    except ValidationError as error:
+        raise ConfigError(format_validation_error(error, str(path))) from error
