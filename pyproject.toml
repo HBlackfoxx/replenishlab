@@ -52,8 +52,9 @@ ignore = [
     "PD010",  # pivot and unstack are the right tools when there is nothing to aggregate
 ]
 
-# The specifications write the standard deviation as sigma; so do the docstrings.
-allowed-confusables = ["σ"]
+# The specifications write the standard deviation as sigma and products with a multiplication
+# sign; so do the docstrings and the reports.
+allowed-confusables = ["σ", "×"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["B011"]

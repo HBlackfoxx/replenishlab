@@ -209,7 +209,6 @@ CURRENT_POLICY = Table(
 STOCK_ADJUSTMENTS = Table(
     name="stock_adjustments",
     required=False,
-    reserved=True,
     columns=(
         Column("date", ColumnType.DATE, required=True),
         _item(),

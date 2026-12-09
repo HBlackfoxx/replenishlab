@@ -50,10 +50,20 @@ class CostConfig(_Model):
     shortage: ShortageConfig = ShortageConfig()
 
 
+class CalibrationConfig(_Model):
+    """Choices of the calibration step (calibration specification)."""
+
+    lead_time_outliers: Literal["keep", "cap"] = "keep"
+    simulate_yield: bool = False
+    twin_scenarios: int = Field(default=200, ge=20)
+    seed: int = Field(default=0, ge=0)
+
+
 class DatasetConfig(_Model):
     dataset: DatasetInfo = DatasetInfo()
     costs: CostConfig = CostConfig()
     review_period_days: int = Field(default=1, ge=1)
+    calibration: CalibrationConfig = CalibrationConfig()
 
 
 def format_validation_error(error: ValidationError, source: str) -> str:
