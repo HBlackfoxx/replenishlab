@@ -8,7 +8,8 @@
 > company's catalogue is not there yet. Calibration and the backtest have
 > been checked on synthetic companies and run on one public sales file,
 > where the simulator turned out optimistic (see "Public data"); never on a
-> real company's full export. The ERP add-on does not exist yet.
+> real company's full export. A policy server and an Odoo add-on exist; the
+> add-on runs on Odoo 20 and has been tried on a demo database only.
 
 ReplenishLab is an open-source framework that turns a company's ordinary ERP
 exports into a calibrated inventory simulator, trains reinforcement learning
@@ -37,6 +38,9 @@ ERP exports ──► canonical tables ──► calibrated simulator ──► 
 | `replenishlab evaluate` | Tunes classical policies, runs every policy, classical or trained, on the same unseen scenarios, and writes the evaluation report |
 | `replenishlab backtest` | Does all of it on a data folder in one command: validate, calibrate, check the twin, evaluate, replay the recorded history |
 | `replenishlab convert` | Converts a public dataset you have obtained (UCI Online Retail) into the tables |
+| `replenishlab extract-odoo` | Reads an Odoo 19 or 20 database into the tables through its JSON-2 API, read-only |
+| `replenishlab serve` | Starts the policy server: order recommendations over HTTP for the items of a calibrated folder, with a decision log (needs the `serve` extra) |
+| `replenishlab export-decisions` | Writes the decision log as a table: each recommendation, the state it was made in, and what the planner ordered |
 
 From Python, the library also provides:
 
@@ -46,7 +50,8 @@ From Python, the library also provides:
 | `replenishlab.policies` | Classical rules (base-stock, min/max, reorder point with fixed quantity, capped base-stock, constant order, newsvendor), Odoo 20's own reordering rule and purchase suggestion, the company's own stated rule, tuning of their parameters by simulation, the exact optimal policy for small items, and a plain sentence explaining any recommendation |
 | `replenishlab.calibrate` | Item profiles from a dataset, twin validation, and history replay: any policy run against the demand and lead times that were recorded, or against scenarios resampled from them |
 | `replenishlab.evaluate` | Policies compared on identical random scenarios, with a confidence interval on every figure and every difference; results over several training runs; a stress suite; a lower bound on cost; a backtest on a company's recorded history; reference suites with known optimal costs; the report |
-| `replenishlab.adapters` | Converters from public datasets to the tables. They read files you supply and download nothing |
+| `replenishlab.adapters` | Converters to the tables: from public dataset files you supply, and from an Odoo database |
+| `replenishlab.serve` | Recommendations for item states through a safety chain (range check, order constraints, optional guard band, classical fallback), and the decision log |
 | `replenishlab.learn` | Learned policies: a network that sets the safety factor and order cap of a classical rule from the item's parameters and state, trained by gradient descent through a PyTorch copy of the simulator; saved policies; TD3 and PPO agents for comparison |
 | `replenishlab.envs` | Gymnasium environments on the simulator |
 
@@ -370,6 +375,66 @@ was looked at on it: for the newsvendor rule the score runs from 0.509 to
 0.543 across windows of 3 demands to all of them. No learned policy has been
 scored on it yet.
 
+## Recommendations out: the server and Odoo
+
+```
+pip install -e ".[serve]"
+replenishlab backtest .local/data/demo
+replenishlab serve .local/runs/synthetic-company/backtest
+```
+
+The server holds no stock figures. A caller sends, per item, what is on hand,
+what is on order and what was sold lately, and gets back a recommended
+quantity, the stock level it aims at, what the classical rule would order,
+a one-sentence explanation and flags. `POST /v1/recommendations` answers,
+`POST /v1/decisions` records what the planner actually ordered, and
+`http://127.0.0.1:8000/docs` describes every endpoint. Without `--policy` the
+recommendations come from a tuned classical rule; with a trained policy file,
+every answer goes through a safety chain:
+
+1. An item the policy was not trained for keeps the classical rule, flagged
+   `out_of_training_range`.
+2. Pack size, minimum and maximum order are always enforced.
+3. With `--guard-band 0.5:2`, the quantity stays between half and double what
+   the ERP itself suggests.
+4. If the policy file is damaged or the policy fails, the classical rule
+   answers, flagged. An item with a profile always gets a recommendation.
+
+One rule comes before all of these: what customers are already owed, beyond
+the stock on hand and on order, is always ordered.
+
+Every recommendation and every decision goes to a log (`decisions.sqlite` in
+the served folder) with the state it was made in and no user name.
+`replenishlab export-decisions FOLDER --out decisions.parquet` writes it as
+one table: the raw material for learning from what planners did.
+
+The server listens on this machine only, unless told otherwise. Set the
+environment variable `REPLENISHLAB_TOKEN` to require a token from callers.
+
+### Odoo
+
+Two pieces connect Odoo 19 or 20, both written from the field names in Odoo's
+20.0 source. Both have been run against Odoo 20.0 on its demo database, not
+yet against a real company's database, and not against Odoo 19.
+
+- `replenishlab extract-odoo https://your-odoo --out FOLDER` reads products,
+  stock movements, purchase orders, current stock and reordering rules through
+  Odoo's JSON-2 API, with an API key taken from the environment variable
+  `ODOO_API_KEY`. It can only read: the client refuses every method that is
+  not on a short list of reading methods, and a read-only API key is enough.
+  Vendors come out as `partner-<id>`, and no person's name is read. Against a
+  stand-in for the API that serves a generated company, it recovers that
+  company's demand, purchase orders and stock levels; against Odoo 20's demo
+  database, what it extracted matched what Odoo reports, item by item.
+- `connectors/odoo/replenishlab_shadow/` is an add-on that shows the
+  server's recommendation beside Odoo's own "To Order" quantity on the
+  Replenishment screen, with flags and the explanation, and sends approved
+  purchase order quantities to the decision log. It writes only its own
+  columns: it never creates, changes or confirms a purchase order and never
+  changes a reordering rule. If the server cannot be reached, the column
+  shows Odoo's own quantity with a flag. All of this was run in Odoo 20.0 on
+  a demo database, not yet on a real company's. See its own README.
+
 ## Design rules
 
 1. **RL wraps the classical rule, it does not replace it.** The learned policy
@@ -386,7 +451,7 @@ scored on it yet.
 ## Development
 
 ```
-pip install -e ".[dev,train]"
+pip install -e ".[dev,train,serve]"
 python scripts/check.py
 ```
 
