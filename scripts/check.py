@@ -9,8 +9,8 @@ Run it before every commit:
     python scripts/check.py --slow          also run the slow tests (large benchmark instances)
 
 Python 3.12 and 3.13 must pass. 3.14 is tried and allowed to fail. The other
-Pythons get the training extra too (PyTorch for the processor, from PyPI), so
-the tests of the learned policies run there as well.
+Pythons get the training and server extras too (PyTorch for the processor, from PyPI), so
+the tests of the learned policies and of the server run there as well.
 """
 
 from __future__ import annotations
@@ -49,7 +49,7 @@ def tests_on(version: str) -> bool | None:
         )
         return None
     command = [uv, "run", "--isolated", "--no-python-downloads", "--python", version]
-    extras = ["--extra", "dev", "--extra", "train"]
+    extras = ["--extra", "dev", "--extra", "train", "--extra", "serve"]
     return run(f"tests on Python {version}", [*command, *extras, "pytest"])
 
 

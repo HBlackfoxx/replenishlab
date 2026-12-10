@@ -1,11 +1,12 @@
-"""Command line: ``validate``, ``synth``, ``calibrate``, ``train``, ``evaluate`` and ``backtest``.
+"""Command line: from ``validate`` and ``synth`` to ``backtest`` and ``serve``.
 
-Requirements FR-CLI-01 to FR-CLI-06.
+Requirements FR-CLI-01 to FR-CLI-10.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
@@ -38,6 +39,7 @@ from replenishlab.schema import (
     load_dataset,
     write_reports,
 )
+from replenishlab.serve import DecisionLog, GuardBand, Recommender, ServingSettings, export_log
 from replenishlab.sim import ItemProfile
 from replenishlab.synth import generate_company, load_synth_config, write_company
 
@@ -416,6 +418,128 @@ def backtest(
     typer.echo(f"  evaluation:   {markdown_path}")
     typer.echo(f"                {json_path}")
     raise typer.Exit(1 if result.twin.status == "failed" else 0)
+
+
+TOKEN_VARIABLE = "REPLENISHLAB_TOKEN"
+
+
+def _guard_band(text: str | None) -> GuardBand | None:
+    if text is None:
+        return None
+    try:
+        low, high = (float(part) for part in text.split(":"))
+        return GuardBand(low, high)
+    except ValueError as error:
+        raise typer.BadParameter(
+            "give the guard band as LOW:HIGH with 0 <= LOW <= 1 <= HIGH, for example 0.5:2"
+        ) from error
+
+
+@app.command()
+def serve(
+    run_dir: Annotated[
+        Path,
+        typer.Argument(help="Folder written by `calibrate` or `backtest` (holds profiles.json)."),
+    ],
+    policy: Annotated[
+        Path | None,
+        typer.Option("--policy", help="A trained policy file. Without it: the classical policy."),
+    ] = None,
+    host: Annotated[
+        str, typer.Option("--host", help="Address to listen on. Keep the default on a laptop.")
+    ] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", min=1, max=65535)] = 8000,
+    data: Annotated[
+        Path | None,
+        typer.Option(
+            "--data", help="Folder of tables that POST /v1/profiles/refresh calibrates again."
+        ),
+    ] = None,
+    guard_band: Annotated[
+        str | None,
+        typer.Option(
+            "--guard-band",
+            help="LOW:HIGH, for example 0.5:2: keep recommendations within these multiples "
+            "of the ERP's own suggestion.",
+        ),
+    ] = None,
+    classical: Annotated[
+        str, typer.Option("--classical", help="The tuned classical policy used as fallback.")
+    ] = "capped_base_stock",
+) -> None:
+    """Start the policy server: recommendations over HTTP, with a decision log.
+
+    The decision log is written to RUN_DIR/decisions.sqlite. When the
+    environment variable REPLENISHLAB_TOKEN is set, callers must send it as a
+    bearer token. A policy file that cannot be read does not stop the server:
+    it answers with the classical policy and flags every answer. Exit code 2:
+    the folder has no usable profiles, or the `serve` extra is missing.
+    """
+    try:
+        import uvicorn
+
+        from replenishlab.serve.app import Server, create_app
+    except ImportError as error:
+        typer.echo(
+            f"Error: the server needs FastAPI and uvicorn ({error}). Install the 'serve' "
+            'extra: pip install -e ".[serve]"',
+            err=True,
+        )
+        raise typer.Exit(2) from error
+    settings = ServingSettings(classical=classical, guard_band=_guard_band(guard_band))
+
+    def load() -> Recommender:
+        return Recommender.from_folder(
+            run_dir, policy=policy, settings=settings, progress=typer.echo
+        )
+
+    def refresh() -> Recommender:
+        assert data is not None
+        dataset = load_dataset(data)
+        calibration = run_calibration(dataset)
+        write_calibration(calibration, validate_twin(calibration, dataset), run_dir)
+        return load()
+
+    try:
+        recommender = load()
+    except (OSError, ValueError, KeyError) as error:
+        typer.echo(f"Error: {run_dir} cannot be served ({error})", err=True)
+        raise typer.Exit(2) from error
+    described = recommender.describe()
+    typer.echo(f"Serving {described['items']} items from {run_dir}")
+    typer.echo(f"  policy: {described['policy_version']}")
+    if recommender.learned_problem is not None:
+        typer.echo(
+            f"  the policy file could not be used ({recommender.learned_problem}): "
+            "answering with the classical policy"
+        )
+    token = os.environ.get(TOKEN_VARIABLE) or None
+    typer.echo(f"  token: {'required' if token else 'none (set ' + TOKEN_VARIABLE + ')'}")
+    log = DecisionLog(run_dir / "decisions.sqlite")
+    server = Server(recommender, log, token=token, refresh=refresh if data is not None else None)
+    try:
+        uvicorn.run(create_app(server), host=host, port=port, log_level="warning")
+    finally:
+        log.close()
+
+
+@app.command("export-decisions")
+def export_decisions(
+    run_dir: Annotated[Path, typer.Argument(help="The folder a server writes its log to.")],
+    out: Annotated[Path, typer.Option("--out", help="File to write: .parquet or .csv.")],
+) -> None:
+    """Export the decision log: one row per recommendation with the planner's decision.
+
+    Each row holds the state the recommendation was made in, the learned, the
+    classical and the ERP's quantities, what the planner ordered and, when
+    known, what happened next. No user identity is in it.
+    """
+    try:
+        rows = export_log(run_dir / "decisions.sqlite", out)
+    except FileNotFoundError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(2) from error
+    typer.echo(f"{rows} recommendations written to {out}")
 
 
 class PublicDataset(StrEnum):
