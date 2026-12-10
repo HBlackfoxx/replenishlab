@@ -56,6 +56,8 @@ scenarios neither has seen, and prints the exact optimum beside them.
 its own rule and a tuned one against its recorded history.
 `examples/train_and_compare.py` trains a policy for the lost-sales test bed
 and compares it with tuned classical rules and the exact optimum.
+`examples/score_on_inventorybench.py` scores classical policies on an
+external benchmark (see "An external benchmark").
 
 The simulator and the exact solver are checked against each other and against
 the literature: on the 32 instances of the classic lost-sales test bed
@@ -325,6 +327,48 @@ The simulator cannot be validated on this file (no stock levels, no stated
 rule), and the report says "unvalidated" throughout. This example shows the
 tool on real demand; it also shows that the demand model needs a trend before
 its costs can be trusted on data like this.
+
+## An external benchmark
+
+[InventoryBench](https://github.com/TianyiPeng/InventoryBench) (Baek, Fu, Ma
+and Peng, 2026; MIT licence) is a benchmark this project did not design:
+1,320 lost-sales games of about fifty periods, from synthetic demand patterns
+and from weekly sales of real products, with a lead time of zero, of four
+periods, or random with some orders never arriving. A policy sees five past
+demands and then orders once a period. Its score is the share of the
+perfect-foresight reward it earns, from 0 to 1.
+
+```
+git clone https://github.com/TianyiPeng/InventoryBench
+python examples/score_on_inventorybench.py InventoryBench
+```
+
+The benchmark is not shipped here and none of its code is run:
+`replenishlab.evaluate.inventorybench` reads its instance files and plays its
+game by the documented rules. Replaying the decisions the benchmark ships for
+its own entries gives its own scores exactly, which is how the rules were
+checked.
+
+Its demand moves, so each policy is re-fitted at every period: an item
+profile is fitted to the last eight demands and to the lead times seen so
+far, the policy is built for it (and tuned by simulation, when it has
+parameters), and it gives one order.
+
+| Player | Score |
+|---|---|
+| The benchmark's own baseline (capped base-stock) | 0.445 |
+| Best entry shipped with the benchmark (a language model correcting that baseline) | 0.538 |
+| Textbook newsvendor rule, re-fitted each period | 0.539 |
+| Base-stock, re-fitted and tuned each period | 0.564 |
+| Capped base-stock, re-fitted and tuned each period | 0.586 |
+
+The first two rows are the benchmark's files; the others were computed here
+and have not been submitted to its leaderboard. A later paper reports about
+0.62 to 0.63 for a specially built controller; that figure was not
+reproduced here. The benchmark has no held-out part, and the fitting window
+was looked at on it: for the newsvendor rule the score runs from 0.509 to
+0.543 across windows of 3 demands to all of them. No learned policy has been
+scored on it yet.
 
 ## Design rules
 
