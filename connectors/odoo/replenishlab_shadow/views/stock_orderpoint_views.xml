@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- Read-only columns beside Odoo's own "To Order" on the Replenishment screen. -->
+    <record id="view_warehouse_orderpoint_tree_editable_replenishlab" model="ir.ui.view">
+        <field name="name">stock.warehouse.orderpoint.list.replenishlab</field>
+        <field name="model">stock.warehouse.orderpoint</field>
+        <field name="inherit_id" ref="stock.view_warehouse_orderpoint_tree_editable"/>
+        <field name="arch" type="xml">
+            <field name="qty_to_order" position="after">
+                <field name="rl_has_recommendation" column_invisible="True"/>
+                <field name="rl_recommended_qty" readonly="1" optional="show" width="80"
+                       decoration-bf="rl_has_recommendation"
+                       decoration-muted="not rl_has_recommendation"/>
+                <field name="rl_reference_qty" readonly="1" optional="hide" width="80"/>
+                <field name="rl_flags" readonly="1" optional="show" decoration-warning="rl_flags"/>
+                <field name="rl_explanation" readonly="1" optional="hide"/>
+                <field name="rl_source" readonly="1" optional="hide"/>
+                <field name="rl_updated_at" readonly="1" optional="hide"/>
+            </field>
+        </field>
+    </record>
+
+    <!-- "Refresh recommendations" in the Action menu of selected rules. -->
+    <record id="action_replenishlab_refresh" model="ir.actions.server">
+        <field name="name">Refresh recommendations</field>
+        <field name="model_id" ref="stock.model_stock_warehouse_orderpoint"/>
+        <field name="binding_model_id" ref="stock.model_stock_warehouse_orderpoint"/>
+        <field name="binding_view_types">list</field>
+        <field name="state">code</field>
+        <field name="code">records.action_rl_refresh()</field>
+    </record>
+</odoo>

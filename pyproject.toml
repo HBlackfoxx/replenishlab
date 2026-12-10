@@ -73,6 +73,12 @@ allowed-confusables = ["σ", "×"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/*" = ["B011"]
+# The Odoo add-on follows Odoo's conventions: packages that only import their modules,
+# a manifest that is one dictionary, and the Python version Odoo runs on.
+"connectors/odoo/*/__init__.py" = ["F401"]
+"connectors/odoo/*/models/__init__.py" = ["F401"]
+"connectors/odoo/*/__manifest__.py" = ["B018"]
+"connectors/odoo/*" = ["UP017"]
 
 [tool.mypy]
 python_version = "3.12"

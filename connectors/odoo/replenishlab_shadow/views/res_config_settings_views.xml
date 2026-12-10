@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <record id="res_config_settings_view_form_replenishlab" model="ir.ui.view">
+        <field name="name">res.config.settings.view.form.inherit.replenishlab</field>
+        <field name="model">res.config.settings</field>
+        <field name="inherit_id" ref="stock.res_config_settings_view_form"/>
+        <field name="arch" type="xml">
+            <xpath expr="//app[@name='stock']" position="inside">
+                <block title="ReplenishLab" name="replenishlab_shadow_settings">
+                    <setting id="replenishlab_server"
+                             help="Where the policy server listens. Item figures go to this address and nowhere else.">
+                        <field name="replenishlab_server_url" placeholder="http://127.0.0.1:8000"/>
+                    </setting>
+                    <setting id="replenishlab_server_token"
+                             help="The shared token the server was started with, if any.">
+                        <field name="replenishlab_token" password="True"/>
+                    </setting>
+                </block>
+            </xpath>
+        </field>
+    </record>
+</odoo>
