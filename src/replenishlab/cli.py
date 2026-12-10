@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Sequence
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Annotated
@@ -15,7 +16,13 @@ from typing import Annotated
 import typer
 
 from replenishlab import __version__
-from replenishlab.adapters import AdapterError, read_source, write_conversion
+from replenishlab.adapters import (
+    AdapterError,
+    OdooClient,
+    extract_odoo,
+    read_source,
+    write_conversion,
+)
 from replenishlab.adapters import convert as convert_online_retail
 from replenishlab.calibrate import (
     CalibrationError,
@@ -540,6 +547,50 @@ def export_decisions(
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(2) from error
     typer.echo(f"{rows} recommendations written to {out}")
+
+
+ODOO_KEY_VARIABLE = "ODOO_API_KEY"
+
+
+@app.command("extract-odoo")
+def extract_odoo_tables(
+    url: Annotated[
+        str, typer.Argument(help="Address of the Odoo server, e.g. https://odoo.example.com")
+    ],
+    out: Annotated[Path, typer.Option("--out", help="Folder to write the canonical tables to.")],
+    database: Annotated[
+        str | None,
+        typer.Option("--database", help="Database name, when the server hosts several."),
+    ] = None,
+    since: Annotated[
+        datetime | None,
+        typer.Option("--since", formats=["%Y-%m-%d"], help="Read movements from this day on."),
+    ] = None,
+    name: Annotated[str, typer.Option("--name", help="Dataset name.")] = "odoo",
+) -> None:
+    """Read an Odoo 19 or 20 database into the canonical tables, through its JSON-2 API.
+
+    The API key is taken from the environment variable ODOO_API_KEY, never
+    from the command line; a read-only key is enough. The extraction only
+    reads: it calls no method that creates or changes a record. What it
+    assumed is written to CONVERSION.md.
+    """
+    key = os.environ.get(ODOO_KEY_VARIABLE)
+    if not key:
+        typer.echo(
+            f"Error: set the environment variable {ODOO_KEY_VARIABLE} to an API key.", err=True
+        )
+        raise typer.Exit(2)
+    client = OdooClient(url, key, database)
+    try:
+        conversion = extract_odoo(client, name=name, since=None if since is None else since.date())
+    except AdapterError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(2) from error
+    write_conversion(conversion, out)
+    typer.echo(f"Extracted {url} to {out} ({client.calls} calls)")
+    for note in conversion.notes:
+        typer.echo(f"  {note}")
 
 
 class PublicDataset(StrEnum):

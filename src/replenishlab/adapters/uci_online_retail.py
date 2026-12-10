@@ -53,6 +53,7 @@ class Conversion:
     tables: dict[str, pd.DataFrame]
     config: dict[str, Any]
     notes: list[str] = field(default_factory=list)
+    source: str = "convert uci-online-retail"
 
 
 def read_source(path: Path) -> pd.DataFrame:
@@ -200,7 +201,7 @@ def write_conversion(conversion: Conversion, out_dir: Path) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     for table, frame in conversion.tables.items():
         frame.to_csv(out_dir / f"{table}.csv", index=False, lineterminator="\n")
-    header = "# Written by `replenishlab convert uci-online-retail`. Costs are assumptions.\n"
+    header = f"# Written by `replenishlab {conversion.source}`. Costs are assumptions.\n"
     (out_dir / "replenishlab.yaml").write_text(
         header + yaml.safe_dump(conversion.config, sort_keys=False),
         encoding="utf-8",
