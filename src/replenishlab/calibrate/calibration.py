@@ -7,6 +7,8 @@ Calibration specification, sections 1 to 4. The order of work:
 3. a second pass in which each stockout day is given the demand the first fit
    expects for it, so that seasonal factors are not flattened by the days on
    which the shelf was empty;
+   on request, one more pass that follows the level of demand through the
+   history, so that the fitted level is the one of the last day;
 4. lead times, costs, and the item profile the simulator runs on;
 5. two diagnostics per item: whether its censored history could show the
    demand level that matters, and how far a heavier-tailed assumption moves
@@ -33,6 +35,7 @@ from replenishlab.calibrate.demand import (
     seasonal_factors,
 )
 from replenishlab.calibrate.lead_time import LeadTimeFit, LeadTimeSummary, fit_lead_times
+from replenishlab.calibrate.level import relative_level
 from replenishlab.calibrate.series import DailySeries, build_series
 from replenishlab.provenance import Provenance, current_provenance
 from replenishlab.schema import Dataset, DatasetConfig
@@ -69,6 +72,8 @@ class CalibratedItem:
     ``max_observable`` is the largest demand the item's stock ever allowed to
     be seen in one day. ``stock_level_shift`` is the relative change of the
     reference stock level under a heavier-tailed fit, for flagged items.
+    ``level_ratio`` is the level of demand the profile holds over the average
+    level of the history: one unless the level at the end was asked for.
     """
 
     profile: ItemProfile
@@ -79,6 +84,7 @@ class CalibratedItem:
     max_observable: float
     stock_level_shift: float | None
     flags: tuple[str, ...]
+    level_ratio: float = 1.0
 
     @property
     def item_id(self) -> str:
@@ -102,6 +108,7 @@ class CalibratedItem:
             "large_order_share": fit.large_share,
             "sales_per_day": fit.naive_mean,
             "fitted_mean_daily_demand": fit.fitted_mean,
+            "level_ratio": self.level_ratio,
             "std_daily_demand": profile.std_daily_demand,
             "lead_time_mean": profile.lead_time_mean,
             "lead_time_std": profile.lead_time_std,
@@ -131,7 +138,9 @@ class Calibration:
 
     ``factors[item, day]`` is the fitted seasonal factor of each day of the
     series, and ``censored[item, day]`` marks the days whose recorded sales are
-    only a lower bound on demand.
+    only a lower bound on demand. When the level at the end of the history
+    was asked for, a day's factor also holds the level of that day relative
+    to the last one.
     """
 
     dataset_name: str
@@ -202,6 +211,19 @@ def _fit_all(
     return fits
 
 
+LEVEL_MOVED = 0.10
+"""An item's level counts as moved when it stands this far from its average."""
+
+
+def _ordinary(fits: list[DemandFit]) -> tuple[FloatArray, FloatArray]:
+    """Per item, the mean of an ordinary day at factor one and its variance-to-mean ratio."""
+    models = [ordinary_demand(fit.model) for fit in fits]
+    mean = np.asarray([model.base_mean for model in models], dtype=np.float64)
+    variance = np.asarray([model.base_variance for model in models], dtype=np.float64)
+    index = np.maximum(np.divide(variance, mean, out=np.ones_like(mean), where=mean > 0), 1.0)
+    return mean, index
+
+
 def _reference_level(profile: ItemProfile) -> float:
     """The analytic newsvendor level: mean demand over the protection interval plus safety."""
     z = float(safety_factor(np.asarray([profile.critical_ratio]))[0])
@@ -255,6 +277,26 @@ def calibrate(dataset: Dataset) -> Calibration:
         factors = seasonal_factors(values, weights, series, categories)
         daily = _daily_factors(factors, series)
         fits = _fit_all(series, censored, factors, daily, integer_units, settings.seed)
+
+    level_ratio = np.ones(n)
+    if settings.level == "recent":
+        # One more pass: follow the level through the history and fit the level of its end.
+        average, index = _ordinary(fits)
+        relative, pooled = relative_level(
+            series.sales, average[:, None] * daily, series.active, censored, index
+        )
+        daily = daily * (relative / relative[:, -1:])
+        fits = _fit_all(series, censored, factors, daily, integer_units, settings.seed)
+        recent, _ = _ordinary(fits)
+        level_ratio = np.divide(recent, average, out=np.ones(n), where=average > 0)
+        moved = int((np.abs(level_ratio - 1.0) > LEVEL_MOVED).sum())
+        notes.append(
+            "The profiles hold the level of demand at the end of the history, not its "
+            f"average (`calibration.level: recent`). {moved} of {n} items stand more than "
+            f"{LEVEL_MOVED:.0%} away from their average level, and the dataset as a whole at "
+            f"{float(pooled[-1]):.2f} times its own. Earlier days are compared with a level "
+            "they did not have when the history is replayed or simulated with these profiles."
+        )
 
     if lost_sales and not series.informed.any():
         notes.append(
@@ -335,6 +377,7 @@ def calibrate(dataset: Dataset) -> Calibration:
                 max_observable=max_observable,
                 stock_level_shift=shift,
                 flags=tuple(flags),
+                level_ratio=float(level_ratio[row]),
             )
         )
 

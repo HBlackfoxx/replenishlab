@@ -55,6 +55,9 @@ class CalibrationConfig(_Model):
 
     ``assumed_lead_time_days`` is used only when the dataset holds no receipt
     at all (sales-only data): every item then gets that constant lead time.
+    ``level`` says which level of demand an item profile holds: the
+    ``average`` of the history, or the ``recent`` one, as demand stood at the
+    end of it (calibration specification, section 1.9).
     """
 
     lead_time_outliers: Literal["keep", "cap"] = "keep"
@@ -62,6 +65,7 @@ class CalibrationConfig(_Model):
     assumed_lead_time_days: int = Field(default=1, ge=0)
     twin_scenarios: int = Field(default=200, ge=20)
     seed: int = Field(default=0, ge=0)
+    level: Literal["average", "recent"] = "average"
 
 
 class DatasetConfig(_Model):

@@ -539,6 +539,12 @@ def run_backtest(
         "of stock cannot be told from a day without demand. Recorded sales were taken as "
         "demand, which understates it.",
     ]
+    if calibration.config.calibration.level == "recent":
+        limits.append(
+            "The item profiles hold the level of demand at the end of the fitted history "
+            "(`calibration.level: recent`), not its average. The replay rows on the fitted "
+            "period compare earlier days with that level: read the held-out rows."
+        )
     if held_out is not None:
         limits.insert(
             0,
