@@ -389,6 +389,16 @@ def backtest(
             "before, then replay the N days as a test nothing has seen.",
         ),
     ] = 0,
+    refit_days: Annotated[
+        int,
+        typer.Option(
+            "--refit-days",
+            min=0,
+            help="With --holdout-days: replay the days set aside a second time, fitting "
+            "the profiles and tuning the policies again every R days on what was known "
+            "by then. Each refit costs a calibration and a tuning.",
+        ),
+    ] = 0,
 ) -> None:
     """From a data folder to the full report: validate, calibrate, evaluate, replay history.
 
@@ -422,6 +432,7 @@ def backtest(
             settings,
             learned=policy or (),
             holdout_days=holdout_days,
+            refit_days=refit_days,
             progress=typer.echo,
         )
     except ImportError as error:

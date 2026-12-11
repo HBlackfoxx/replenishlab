@@ -62,6 +62,7 @@ class ReportContext:
     twin: str | None = None
     twin_messages: list[str] = field(default_factory=list)
     history: pd.DataFrame | None = None
+    refit_days: int = 0
     explanations: list[str] = field(default_factory=list)
     explanations_note: str = ""
     training: list[dict[str, Any]] = field(default_factory=list)
@@ -648,6 +649,16 @@ def render_markdown(study: Study, context: ReportContext) -> str:
                     "ranking hold on what happened, not how the policies would do on days "
                     "not yet seen. `backtest --holdout-days N` sets the last N days aside "
                     "for that."
+                )
+                + (
+                    ' "Held out, refitted" is those same days as a company that keeps its '
+                    f"figures up to date would live them: every {context.refit_days} days the "
+                    "profiles are fitted again on everything known by then and the policies "
+                    "tuned again, and the replay goes on from the stock each policy has "
+                    "reached. Its simulated column is drawn from the profiles in force on "
+                    "each day."
+                    if context.refit_days
+                    else ""
                 )
                 + (
                     " The learned policy is represented by its first training run."

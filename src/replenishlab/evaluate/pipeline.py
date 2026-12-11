@@ -14,7 +14,7 @@ from __future__ import annotations
 import dataclasses
 import datetime as dt
 import tempfile
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,9 +34,9 @@ from replenishlab.calibrate import (
     load_profiles,
     validate_twin,
 )
-from replenishlab.evaluate.harness import backtest
+from replenishlab.evaluate.harness import PolicyFactory, Refit, backtest, stages
 from replenishlab.evaluate.report import ReportContext
-from replenishlab.evaluate.study import Study, StudyConfig, run_study
+from replenishlab.evaluate.study import Study, StudyConfig, retune, run_study
 from replenishlab.evaluate.suites import SUITES
 from replenishlab.policies import CompanyPolicy, Fallback, Newsvendor, Policy, explain
 from replenishlab.schema import ConfigError, Dataset, Verdict
@@ -51,6 +51,7 @@ HISTORY_GAP = 1.5
 """A replay that costs this many times the simulation, or its inverse, goes to the limits."""
 REPLAY_SCENARIOS = 16
 HELD_OUT = "held out"
+REFITTED = "held out, refitted"
 HOLDOUT_MIN_DAYS = 14
 """A held-out replay needs at least this many days."""
 HOLDOUT_MIN_FIT_DAYS = 180
@@ -226,8 +227,23 @@ def _item_index(study: Study, profiles: Sequence[ItemProfile]) -> npt.NDArray[np
     return np.asarray([position[p.item_id, p.location_id] for p in profiles], dtype=np.int64)
 
 
+def _factories(study: Study, policies: Mapping[str, Policy]) -> dict[str, PolicyFactory]:
+    """Per outcome of a study, a function that builds its policy for some of the items."""
+
+    def factory(policy: Policy) -> PolicyFactory:
+        return lambda profiles: policy.subset(_item_index(study, profiles))
+
+    return {
+        name: factory(policies["learned#1" if name == "learned" else name])
+        for name in study.outcomes
+    }
+
+
 def simulated_replays(
-    study: Study, replays: Sequence[HistoryReplay], seed: int
+    study: Study,
+    replays: Sequence[HistoryReplay],
+    seed: int,
+    refits: Sequence[Refit] = (),
 ) -> dict[str, float]:
     """What the fitted models give for the items, days and starting stock of some replays.
 
@@ -236,32 +252,88 @@ def simulated_replays(
     days of each replay. This, not the yearly average of the study, is what a
     replay has to be compared with: it shares the season of the days replayed
     and the stock they started from.
+
+    With ``refits`` the demand of each stretch is drawn from the profiles in
+    force during it, and the policies change on the same days as in the
+    replay.
     """
     totals = dict.fromkeys(study.outcomes, 0.0)
+    own = _factories(study, study.policies)
     for replay in replays:
-        drawn = ScenarioSet(
+        plan = stages(replay, refits)
+        scenarios = ScenarioSet(
             "replay",
             seed,
             REPLAY_SCENARIOS,
             horizon_days=replay.streams.n_days,
             warmup_days=0,
             start_date=replay.streams.start_date,
-        ).sample(replay.profiles)
+        )
+        drawn = scenarios.sample(plan[0].profiles)
+        demand = drawn.demand
+        for stage in plan[1:]:
+            demand[:, stage.day :] = scenarios.sample(stage.profiles).demand[:, stage.day :]
         streams = dataclasses.replace(
-            drawn, lead_time=np.repeat(replay.streams.lead_time, REPLAY_SCENARIOS, axis=0)
+            drawn,
+            demand=demand,
+            lead_time=np.repeat(replay.streams.lead_time, REPLAY_SCENARIOS, axis=0),
         )
         streams._forecast = None
-        batch = ItemBatch.from_profiles(replay.profiles, REPLAY_SCENARIOS)
-        index = _item_index(study, replay.profiles)
+        batches = [ItemBatch.from_profiles(stage.profiles, REPLAY_SCENARIOS) for stage in plan]
         for name in study.outcomes:
+            controllers = [
+                (own if stage.policies is None else stage.policies)[name](stage.profiles)
+                for stage in plan
+            ]
             run = simulate(
-                batch,
+                batches[0],
                 streams,
-                study.policy(name).subset(index),
+                controllers[0],
                 start=replay.start_for(REPLAY_SCENARIOS),
+                refits={
+                    stage.day: (batches[number], controllers[number])
+                    for number, stage in enumerate(plan)
+                    if number > 0
+                },
             )
             totals[name] += float(run.cost_per_day.sum()) / REPLAY_SCENARIOS
     return totals
+
+
+def refits_during(
+    dataset: Dataset,
+    study: Study,
+    later: Calibration,
+    first: int,
+    every: int,
+    *,
+    progress: Callable[[str], None] | None = None,
+) -> list[Refit]:
+    """Fit and tune again every ``every`` days of the days set aside (FR-EVA-09).
+
+    ``later`` is the calibration of the whole history and ``first`` the
+    column of its first day set aside. For each refit the tables are cut on
+    the evening before, the profiles fitted on what was known then and the
+    tuned policies of the study tuned again on them. The items are those of
+    the study: one a later fit cannot fit keeps the profile it had.
+    """
+    say = progress or (lambda message: None)
+    series = later.series
+    known = {(profile.item_id, profile.location_id): profile for profile in study.profiles}
+    refits: list[Refit] = []
+    for column in range(first + every, series.n_days, every):
+        day = series.day(column)
+        say(f"fitting again on what was known before {day.isoformat()} ...")
+        with tempfile.TemporaryDirectory() as folder:
+            earlier = dataset_until(dataset, day - dt.timedelta(days=1), Path(folder))
+        newer = {
+            (profile.item_id, profile.location_id): profile
+            for profile in calibrate(earlier).profiles
+        }
+        known = {key: newer.get(key, profile) for key, profile in known.items()}
+        policies = retune(study, tuple(known.values()), progress=progress)
+        refits.append(Refit(day, known, _factories(study, policies)))
+    return refits
 
 
 def replay_history(
@@ -270,6 +342,7 @@ def replay_history(
     seed: int,
     *,
     held_out: tuple[Calibration, int] | None = None,
+    refits: Sequence[Refit] = (),
 ) -> pd.DataFrame | None:
     """Every policy of a study against the recorded history.
 
@@ -279,36 +352,31 @@ def replay_history(
     sales as they are), "filled" (stockout days given the demand the model
     expects; left out when no stockout day is known) and, with ``held_out``,
     "held out": the days from a column of a later calibration on, which the
-    profiles of the study never saw. None when nothing can be replayed.
+    profiles of the study never saw. With ``refits``, those days are replayed
+    once more, "held out, refitted", with the profiles and policies changing
+    on the day of each refit. None when nothing can be replayed.
     """
-
-    def factory(name: str) -> Callable[[Sequence[ItemProfile]], Policy]:
-        policy = study.policy(name)
-        return lambda profiles: policy.subset(_item_index(study, profiles))
-
-    factories = {name: factory(name) for name in study.outcomes}
-    kinds: list[tuple[str, list[HistoryReplay]]] = [
-        ("recorded", history_replays(calibration, seed=seed))
+    factories = _factories(study, study.policies)
+    kinds: list[tuple[str, list[HistoryReplay], Sequence[Refit]]] = [
+        ("recorded", history_replays(calibration, seed=seed), ())
     ]
     if calibration.censored.any():
-        kinds.append(("filled", history_replays(calibration, seed=seed, fill_censored=True)))
+        kinds.append(("filled", history_replays(calibration, seed=seed, fill_censored=True), ()))
     if held_out is not None:
         later, first = held_out
         fitted = {(p.item_id, p.location_id): p for p in study.profiles}
-        kinds.append(
-            (
-                HELD_OUT,
-                history_replays(
-                    later, seed=seed, not_before=first, profiles=fitted, min_days=HOLDOUT_MIN_DAYS
-                ),
-            )
+        aside = history_replays(
+            later, seed=seed, not_before=first, profiles=fitted, min_days=HOLDOUT_MIN_DAYS
         )
+        kinds.append((HELD_OUT, aside, ()))
+        if refits:
+            kinds.append((REFITTED, aside, refits))
     rows: list[dict[str, Any]] = []
-    for kind, replays in kinds:
+    for kind, replays, changes in kinds:
         if not replays:
             continue
-        frame = backtest(factories, replays)
-        expected = simulated_replays(study, replays, seed)
+        frame = backtest(factories, replays, refits=changes)
+        expected = simulated_replays(study, replays, seed, changes)
         for name, outcome in study.outcomes.items():
             part = frame[frame["policy"] == name]
             demand = float(part["demand"].sum())
@@ -396,19 +464,28 @@ def run_backtest(
     *,
     learned: Sequence[Path] = (),
     holdout_days: int = 0,
+    refit_days: int = 0,
     progress: Callable[[str], None] | None = None,
 ) -> Backtest:
     """Calibrate a dataset, validate the twin, evaluate, and replay the recorded history.
 
     With ``holdout_days``, the last days of the history are set aside: the
     profiles are fitted and the policies tuned on what came before, and the
-    days set aside are replayed as a test none of them has seen.
+    days set aside are replayed as a test none of them has seen. With
+    ``refit_days`` as well, they are replayed a second time with the
+    profiles fitted and the policies tuned again every so many days, as a
+    company that keeps its figures up to date would live them.
 
     Raises ``CalibrationError`` when the data cannot be calibrated and
-    ``EvaluationError`` when a policy file cannot be used or too little
-    history is left to fit on.
+    ``EvaluationError`` when a policy file cannot be used, too little
+    history is left to fit on, or the refits asked for cannot happen.
     """
     say = progress or (lambda message: None)
+    if refit_days > 0 and not 0 < refit_days < holdout_days:
+        raise EvaluationError(
+            f"refitting every {refit_days} days needs more than {refit_days} days set aside "
+            f"(--holdout-days is {holdout_days})"
+        )
     held_out: tuple[Calibration, int] | None = None
     fitted_on = dataset
     if holdout_days > 0:
@@ -440,8 +517,11 @@ def run_backtest(
         classes=[item.demand.demand_class for item in calibration.items],
         progress=progress,
     )
+    refits: list[Refit] = []
+    if held_out is not None and refit_days > 0:
+        refits = refits_during(dataset, study, *held_out, refit_days, progress=progress)
     say("replaying the recorded history ...")
-    history = replay_history(study, calibration, config.seed, held_out=held_out)
+    history = replay_history(study, calibration, config.seed, held_out=held_out, refits=refits)
     note, sentences = sample_explanations(study, calibration, config.seed, company is not None)
 
     quality = dataset.quality
@@ -465,6 +545,19 @@ def run_backtest(
             f"The last {holdout_days} days of the history were set aside. The profiles here "
             "were fitted on the days before, so they are a little older than profiles fitted "
             "on everything would be.",
+        )
+    if refits:
+        limits.insert(
+            1,
+            f"In the refitted replay the profiles were fitted and the classical policies "
+            f"tuned again {len(refits)} time{'' if len(refits) == 1 else 's'}, every "
+            f"{refit_days} days. Every other figure of this report comes from the profiles "
+            "fitted before the days set aside."
+            + (
+                " The learned policy was not trained again: it read the newer profiles."
+                if "learned" in study.outcomes
+                else ""
+            ),
         )
     gap = history_gap(history)
     if gap is not None and not 1.0 / HISTORY_GAP <= gap <= HISTORY_GAP:
@@ -520,6 +613,7 @@ def run_backtest(
         ]
         + list(twin.notes),
         history=history,
+        refit_days=refit_days if refits else 0,
         explanations=sentences,
         explanations_note=note,
         training=policies.training,

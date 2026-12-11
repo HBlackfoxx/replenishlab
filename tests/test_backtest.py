@@ -19,7 +19,12 @@ from typer.testing import CliRunner
 from replenishlab.adapters import AdapterError, convert, read_source
 from replenishlab.calibrate import calibrate, dataset_until, history_replays
 from replenishlab.cli import app
-from replenishlab.evaluate import StudyConfig, load_evaluate_config, run_backtest
+from replenishlab.evaluate import (
+    StudyConfig,
+    load_evaluate_config,
+    render_markdown,
+    run_backtest,
+)
 from replenishlab.evaluate.pipeline import company_rule, history_gap, recommended_policy
 from replenishlab.schema import ConfigError, load_dataset
 from tests.test_evaluate_study import SECTIONS
@@ -123,6 +128,9 @@ def test_a_replay_far_from_the_simulation_is_named_in_the_limits() -> None:
     held = history(100.0)
     held.loc[len(held)] = ("newsvendor", "held out", 450.0, 100.0)
     assert history_gap(held) == pytest.approx(4.5)
+    # Refits do not change what is judged: the profiles handed over are those of the cut.
+    held.loc[len(held)] = ("newsvendor", "held out, refitted", 200.0, 100.0)
+    assert history_gap(held) == pytest.approx(4.5)
 
 
 def test_a_dataset_can_be_cut_at_a_day(company: Path, tmp_path: Path) -> None:
@@ -190,6 +198,55 @@ def test_backtest_can_hold_the_last_days_out(company: Path, tmp_path: Path) -> N
     too_much = runner.invoke(app, [*arguments, "--holdout-days", "700"])
     assert too_much.exit_code == 2
     assert "leaves fewer than 180 days to fit on" in too_much.output
+
+
+def test_the_days_held_out_can_be_replayed_with_refits(company: Path, tmp_path: Path) -> None:
+    """Requirement FR-EVA-09."""
+    config = StudyConfig(
+        name="tiny",
+        scenarios=4,
+        horizon_days=120,
+        tune_scenarios=2,
+        tune_horizon_days=120,
+        resamples=100,
+        stress=False,
+        policies=("newsvendor_tuned", "base_stock", "sensing_newsvendor"),
+    )
+    said: list[str] = []
+    result = run_backtest(
+        load_dataset(company), config, holdout_days=60, refit_days=20, progress=said.append
+    )
+    # Sixty days set aside, a refit every twenty: before the 21st and the 41st day.
+    assert sum(line.startswith("fitting again on what was known before") for line in said) == 2
+    assert sum(line == "tuning Base-stock, tuned again ..." for line in said) == 2
+    history = result.context.history
+    assert history is not None
+    assert {"recorded", "held out", "held out, refitted"} <= set(history["demand"])
+    held = history[history["demand"] == "held out"].set_index("policy")
+    refitted = history[history["demand"] == "held out, refitted"].set_index("policy")
+    assert list(refitted.index) == list(held.index)
+    assert (refitted["items"] == held["items"]).all()
+    assert (refitted["cost_per_day"] > 0).all()
+    assert (refitted["simulated_cost_per_day"] > 0).all()
+    # The company's stated rule is the same before and after a refit; tuned levels are not.
+    assert refitted.loc["company", "cost_per_day"] == held.loc["company", "cost_per_day"]
+    assert refitted.loc["base_stock", "cost_per_day"] != held.loc["base_stock", "cost_per_day"]
+    assert (
+        refitted.loc["newsvendor", "simulated_cost_per_day"]
+        != held.loc["newsvendor", "simulated_cost_per_day"]
+    )
+    markdown = render_markdown(result.study, result.context)
+    assert '"Held out, refitted" is those same days' in markdown
+    assert "every 20 days the profiles are fitted again" in markdown
+    assert "tuned again 2 times, every 20 days" in markdown
+
+    # Asked for through the command, refits need days set aside, and more than one stretch.
+    arguments = ["backtest", str(company), "--out", str(tmp_path), *QUICK, "--no-stress"]
+    alone = runner.invoke(app, [*arguments, "--refit-days", "20"])
+    assert alone.exit_code == 2
+    assert "needs more than 20 days set aside" in alone.output
+    too_long = runner.invoke(app, [*arguments, "--holdout-days", "60", "--refit-days", "60"])
+    assert too_long.exit_code == 2
 
 
 def test_backtest_repeats_with_the_same_seed(company: Path, run: Path, tmp_path: Path) -> None:
