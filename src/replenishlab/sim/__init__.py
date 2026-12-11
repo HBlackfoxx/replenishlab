@@ -4,6 +4,7 @@ from replenishlab.sim.constraints import RoundingMode, apply_constraints, violat
 from replenishlab.sim.demand import (
     DEMAND_CLASSES,
     FLAT,
+    BulkDemand,
     Calendar,
     DemandModel,
     HurdleDemand,
@@ -12,6 +13,7 @@ from replenishlab.sim.demand import (
     Seasonality,
     classify_model,
     demand_class,
+    ordinary_demand,
 )
 from replenishlab.sim.engine import (
     Controller,
@@ -43,6 +45,7 @@ __all__ = [
     "DEMAND_CLASSES",
     "FLAT",
     "SET_NAMES",
+    "BulkDemand",
     "Calendar",
     "Controller",
     "DemandModel",
@@ -67,6 +70,7 @@ __all__ = [
     "constant_lead_time",
     "default_warmup_days",
     "demand_class",
+    "ordinary_demand",
     "protection_interval_forecast",
     "replay_streams",
     "safety_factor",

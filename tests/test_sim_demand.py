@@ -9,13 +9,16 @@ import numpy as np
 import pytest
 
 from replenishlab.sim import (
+    BulkDemand,
     Calendar,
     HurdleDemand,
     ItemBatch,
     ItemProfile,
     NegativeBinomialDemand,
     Seasonality,
+    classify_model,
     constant_lead_time,
+    ordinary_demand,
     protection_interval_forecast,
 )
 
@@ -82,6 +85,42 @@ def test_pmf_is_the_distribution_of_a_day(model: object) -> None:
     assert float(pmf @ values) == pytest.approx(model.base_mean, rel=1e-8)  # type: ignore[attr-defined]
     second = float(pmf @ values**2)
     assert second - model.base_mean**2 == pytest.approx(model.base_variance, rel=1e-6)  # type: ignore[attr-defined]
+
+
+def test_large_orders_come_on_top_of_ordinary_demand() -> None:
+    ordinary = NegativeBinomialDemand(5.0, 2.0)
+    model = BulkDemand(ordinary, 0.02, (60.0, 80.0, 150.0))
+    calendar = Calendar.from_start(dt.date(2025, 1, 1), 364)
+    draws = model.sample(np.random.default_rng(2), calendar, 3000)
+    large = draws >= 60
+    # A large day is one of the recorded sizes, and about one day in fifty is large.
+    assert set(np.unique(draws[large])) == {60.0, 80.0, 150.0}
+    assert large.mean() == pytest.approx(0.02, rel=0.05)
+    assert draws[~large].mean() == pytest.approx(5.0, rel=0.02)
+    assert model.base_mean == pytest.approx(0.98 * 5.0 + 0.02 * (60 + 80 + 150) / 3)
+    assert draws.mean() == pytest.approx(model.base_mean, rel=0.02)
+    assert draws.var() == pytest.approx(model.base_variance, rel=0.05)
+    np.testing.assert_allclose(model.mean(calendar), model.base_mean)
+    np.testing.assert_allclose(model.variance(calendar), model.base_variance)
+    # Most of the variance, and little of the mean, comes from the large days.
+    assert model.base_variance > 5 * ordinary.base_variance
+    assert model.base_mean < 1.5 * ordinary.base_mean
+
+    pmf = model.pmf()
+    values = np.arange(len(pmf))
+    assert pmf.sum() == pytest.approx(1.0)
+    assert float(pmf @ values) == pytest.approx(model.base_mean, rel=1e-8)
+    assert pmf[150] == pytest.approx(0.02 / 3)
+    # The class of an item describes its ordinary days.
+    assert ordinary_demand(model) is ordinary
+    assert ordinary_demand(ordinary) is ordinary
+    assert classify_model(model) == classify_model(ordinary)
+    seasonal = BulkDemand(NegativeBinomialDemand(5.0, 2.0, SEASONAL), 0.02, (60.0,))
+    assert seasonal.seasonality is SEASONAL
+    with pytest.raises(ValueError, match="probability"):
+        BulkDemand(ordinary, 0.0, (60.0,))
+    with pytest.raises(ValueError, match="size"):
+        BulkDemand(ordinary, 0.02, ())
 
 
 def test_geometric_is_dispersion_one() -> None:

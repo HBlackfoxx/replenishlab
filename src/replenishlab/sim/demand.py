@@ -326,12 +326,91 @@ class ScaledDemand:
         raise NotImplementedError("a scaled demand model has no distribution over whole units")
 
 
+@dataclass(frozen=True)
+class BulkDemand:
+    """Ordinary demand, and now and then a large order.
+
+    On a day, with probability ``probability``, demand is one of ``sizes``,
+    drawn at random: the large days an item's history holds, in units.
+    Otherwise it is a draw of ``regular``. A count model fitted to every day
+    matches the ordinary days and misses these: on wholesale data a handful of
+    such days can hold a seventh of a year's units and most of its lost sales.
+    The chance of a large order does not follow the season.
+    """
+
+    regular: DemandModel
+    probability: float
+    sizes: tuple[float, ...]
+
+    def __post_init__(self) -> None:
+        if not 0.0 < self.probability < 1.0:
+            raise ValueError("the probability of a large order must be between 0 and 1")
+        if not self.sizes or min(self.sizes) <= 0:
+            raise ValueError("a large order needs at least one size, all positive")
+
+    @property
+    def seasonality(self) -> Seasonality:
+        return self.regular.seasonality
+
+    @property
+    def _size_mean(self) -> float:
+        return float(np.mean(self.sizes))
+
+    @property
+    def _size_square(self) -> float:
+        return float(np.mean(np.square(self.sizes)))
+
+    @property
+    def base_mean(self) -> float:
+        return (
+            1.0 - self.probability
+        ) * self.regular.base_mean + self.probability * self._size_mean
+
+    @property
+    def base_variance(self) -> float:
+        ordinary = self.regular.base_variance + self.regular.base_mean**2
+        second = (1.0 - self.probability) * ordinary + self.probability * self._size_square
+        return max(second - self.base_mean**2, 0.0)
+
+    def mean(self, calendar: Calendar) -> FloatArray:
+        ordinary = self.regular.mean(calendar)
+        return (1.0 - self.probability) * ordinary + self.probability * self._size_mean
+
+    def variance(self, calendar: Calendar) -> FloatArray:
+        ordinary = self.regular.variance(calendar) + self.regular.mean(calendar) ** 2
+        second = (1.0 - self.probability) * ordinary + self.probability * self._size_square
+        return np.asarray(np.maximum(second - self.mean(calendar) ** 2, 0.0))
+
+    def sample(
+        self, rng: np.random.Generator, calendar: Calendar, n_scenarios: int | None = None
+    ) -> FloatArray:
+        ordinary = self.regular.sample(rng, calendar, n_scenarios)
+        large = rng.random(ordinary.shape) < self.probability
+        sizes = rng.choice(np.asarray(self.sizes, dtype=np.float64), size=ordinary.shape)
+        return np.where(large, sizes, ordinary)
+
+    def pmf(self, tail: float = 1e-12) -> FloatArray:
+        ordinary = self.regular.pmf(tail)
+        whole = np.rint(np.asarray(self.sizes)).astype(np.int64)
+        pmf = np.zeros(max(ordinary.size, int(whole.max()) + 1))
+        pmf[: ordinary.size] = (1.0 - self.probability) * ordinary
+        np.add.at(pmf, whole, self.probability / whole.size)
+        return pmf
+
+
+def ordinary_demand(model: DemandModel) -> DemandModel:
+    """The model of ordinary days: the model itself, or what a large-order model wraps."""
+    return model.regular if isinstance(model, BulkDemand) else model
+
+
 def classify_model(model: DemandModel) -> tuple[float, float, str]:
     """ADI, CV² and demand class of a model at its base level (no seasonality).
 
     ADI is one over the chance of a sale on a day; CV² is the squared
-    coefficient of variation of the size of a sale.
+    coefficient of variation of the size of a sale. Occasional large orders
+    are left out: the class describes ordinary days.
     """
+    model = ordinary_demand(model)
     counts = model.counts if isinstance(model, ScaledDemand) else model
     pmf = counts.pmf(1e-10)
     sale = 1.0 - float(pmf[0])
