@@ -7,9 +7,11 @@
 > the known optimum on small reference problems; a single policy for a whole
 > company's catalogue is not there yet. Calibration and the backtest have
 > been checked on synthetic companies and run on one public sales file,
-> where the simulator turned out optimistic (see "Public data"); never on a
-> real company's full export. A policy server and an Odoo add-on exist; the
-> add-on runs on Odoo 20 and has been tried on a demo database only.
+> where the rule whose forecast follows recent sales is the cheapest on
+> held-out days and every rule still costs several times what the fitted
+> models predict (see "Public data"); never on a real company's full export.
+> A policy server and an Odoo add-on exist; the add-on runs on Odoo 20 and
+> has been tried on a demo database only.
 
 ReplenishLab is an open-source framework that turns a company's ordinary ERP
 exports into a calibrated inventory simulator, trains reinforcement learning
@@ -47,7 +49,7 @@ From Python, the library also provides:
 | Part | What it does |
 |---|---|
 | `replenishlab.sim` | A fast inventory simulator: lost sales or backlog, random lead times, and a constraint layer that makes every order feasible (pack size, minimum and maximum order) whatever a policy proposes |
-| `replenishlab.policies` | Classical rules (base-stock, min/max, reorder point with fixed quantity, capped base-stock, constant order, newsvendor), Odoo 20's own reordering rule and purchase suggestion, the company's own stated rule, tuning of their parameters by simulation, the exact optimal policy for small items, and a plain sentence explaining any recommendation |
+| `replenishlab.policies` | Classical rules (base-stock, min/max, reorder point with fixed quantity, capped base-stock, constant order, newsvendor), a forecast that follows recent sales for any rule that reads one, Odoo 20's own reordering rule and purchase suggestion, the company's own stated rule, tuning of their parameters by simulation, the exact optimal policy for small items, and a plain sentence explaining any recommendation |
 | `replenishlab.calibrate` | Item profiles from a dataset, twin validation, and history replay: any policy run against the demand and lead times that were recorded, or against scenarios resampled from them |
 | `replenishlab.evaluate` | Policies compared on identical random scenarios, with a confidence interval on every figure and every difference; results over several training runs; a stress suite; a lower bound on cost; a backtest on a company's recorded history; reference suites with known optimal costs; the report |
 | `replenishlab.adapters` | Converters to the tables: from public dataset files you supply, and from an Odoo database |
@@ -122,6 +124,10 @@ world: that needs a live comparison.
 include trained policies; items outside what a policy was trained on keep a
 tuned classical rule, and the report says how many. `--seed`, `--scenarios`,
 `--horizon-days` and `--no-stress` change the size of the study.
+`--holdout-days N` sets the last N days of the history aside: everything is
+fitted and tuned on the days before, and the N days are replayed as a test
+nothing has seen. Without it, the replay of the recorded history is on the
+same days the models were fitted to, and flatters them.
 
 | Exit code of `backtest` | Meaning |
 |---|---|
@@ -213,7 +219,9 @@ The simulator set up with these profiles is the company's *twin*.
   this (a stockout flag, a stock snapshot at zero, or stock reconstructed from
   movements marks such days) and corrects for it. Weekday and month patterns
   are estimated per item and borrowed from the item's category where its own
-  sales are too few.
+  sales are too few. Where an item has a few days far beyond anything its
+  ordinary demand explains, they are kept apart as occasional large orders,
+  so that the simulator produces them too.
 - **Lead times.** The observed distribution of days from order to receipt.
   An item with few receipts borrows from its supplier; order lines still open
   count as "longer than the wait so far", so slow suppliers are not made to
@@ -305,33 +313,57 @@ retailer actually did.
 
 `--top 300` keeps the 300 items with the largest revenue, and the two
 commands then take about three minutes. Without it, 2,339 items have enough
-history and the backtest takes about twenty minutes. What the reports say:
+history and the backtest takes about twenty minutes.
 
-| Policy | 300 best sellers: simulated | on the recorded year | All items: simulated | on the recorded year |
-|---|---|---|---|---|
-| Base-stock, tuned | 185.4 | 494 | 410.9 | 988 |
-| Capped base-stock, tuned | 187.2 | 513 | 414.9 | 1,021 |
-| Textbook newsvendor rule | 180.5 | 531 | 426.2 | 1,084 |
-| Odoo reordering rule, tuned | 252.3 | 589 | 587.1 | 1,216 |
+Adding `--holdout-days 90` to `backtest` gives the test that counts: the
+models are fitted and the rules tuned on the first nine months, and the last
+90 days, which none of them has seen, are replayed. On the 300 best sellers,
+cost per day in pounds under the assumed costs, as recorded and, beside it,
+what the fitted models predict for the same items and days:
 
-Cost per day, in pounds under the assumed costs. Two things to read in it:
+| Policy | Fitted period: recorded / predicted | Held-out 90 days: recorded / predicted |
+|---|---|---|
+| Base-stock, tuned | 293 / 204 | 1,126 / 214 |
+| Capped base-stock, tuned | 307 / 208 | 1,277 / 216 |
+| Textbook newsvendor rule | 405 / 277 | 1,468 / 303 |
+| Newsvendor rule, tuned | 292 / 203 | 1,139 / 213 |
+| Newsvendor rule following recent sales, tuned | 307 / 209 | 720 / 217 |
+| Odoo reordering rule, tuned | 433 / 314 | 805 / 321 |
 
-- **The simulator is optimistic here.** Every policy costs 2.5 to 2.7 times
-  more on the recorded year than in simulation, and serves about 95% of
-  demand where the simulation says 99%. The fitted models reproduce how much
-  is sold on a day, but not how demand moved through the year: November sold
-  1.8 times the average month, and one year of history cannot tell a season
-  from growth. The report prints the simulated cost beside the recorded one
-  and puts the factor at the top of its limits.
-- **The simulated ranking is not always the recorded one.** On the whole
-  catalogue the tuned base-stock rule is cheapest both ways. On the 300 best
-  sellers the textbook rule wins in simulation and loses on the recorded
-  year.
+Three things to read in it:
 
-The simulator cannot be validated on this file (no stock levels, no stated
-rule), and the report says "unvalidated" throughout. This example shows the
-tool on real demand; it also shows that the demand model needs a trend before
-its costs can be trusted on data like this.
+- **On the days the models were fitted to, they are about 1.4 times too
+  optimistic.** It used to be 2.7 times. The cause was not the season: it
+  was a handful of enormous days per item, wholesale orders that hold a
+  seventh of a year's units and three quarters of its lost sales, which a
+  model of ordinary days never produces. The demand model now keeps such
+  days apart as occasional large orders, drawn from the ones on record.
+- **On days they have not seen, the rules that follow a fitted forecast cost
+  about five times what the models predict.** The held-out days are the
+  autumn, which sold 1.4 to 1.8 times the average month, and a model fitted
+  on the months before holds its level flat.
+- **Rules that follow recent sales win out of sample.** Odoo's reordering
+  rule, which averages recent sales, is the dearest in simulation and beats
+  every rule with a fixed, well-tuned level on the held-out days.
+- **A forecast corrected by recent sales does better still.** The newsvendor
+  rule "following recent sales" multiplies its forecast by what was sold
+  over the last four weeks divided by what the fitted model expected for
+  those days, when the two differ by more than chance explains. On the
+  held-out days it costs 720 against 1,139 for the same rule without the
+  correction, and serves 95% of demand, not 89%. The price is 3% to 5% more
+  where the level did not move. It is still three times what the models
+  predict: it follows a rise only once it has seen it.
+
+The whole catalogue (2,186 items fitted, twenty-four minutes) says the same.
+The fixed-level rules cost about 1.4 times the prediction on the fitted
+period and about six times on the held-out days; the rule following recent
+sales is the cheapest there, 1,802 a day against 2,457 without the correction
+and 1,908 for Odoo's rule.
+
+The report states the factor itself, at the top of its limits. The simulator
+cannot be validated on this file (no stock levels, no stated rule), and the
+report says "unvalidated" throughout. What this example shows is the tool on
+real demand, and what it still lacks: a forecast that follows recent sales.
 
 ## An external benchmark
 
@@ -402,6 +434,13 @@ every answer goes through a safety chain:
 
 One rule comes before all of these: what customers are already owed, beyond
 the stock on hand and on order, is always ordered.
+
+`--classical sensing_newsvendor` makes the classical rule the newsvendor rule
+on a forecast that follows the `recent_sales` the caller sends. A caller that
+knows on which of those days the shelf ended empty should send them as
+`recent_empty`: such a day sold what was there, not what was asked for, and
+without the mark a shortage reads as falling demand. The Odoo add-on does not
+send it yet, which is why this rule is not the default.
 
 Every recommendation and every decision goes to a log (`decisions.sqlite` in
 the served folder) with the state it was made in and no user name.
