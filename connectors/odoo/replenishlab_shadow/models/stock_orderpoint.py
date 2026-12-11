@@ -110,7 +110,10 @@ class StockWarehouseOrderpoint(models.Model):
             expected = line.date_planned.date() if line.date_planned else None
             incoming[line.product_id.id].append((line.product_uom_qty, expected))
 
-        sold = defaultdict(list)
+        # Everything that entered or left the internal locations over the last weeks:
+        # the part exchanged with customers is the sales, and the whole tells what was
+        # on hand at the end of each day.
+        sold, moved = defaultdict(list), defaultdict(list)
         since = fields.Date.subtract(today, days=client.SALES_DAYS)
         lines = self.env["stock.move.line"].search(
             [
@@ -120,15 +123,19 @@ class StockWarehouseOrderpoint(models.Model):
                 "|",
                 "&",
                 ("location_id.usage", "=", "internal"),
-                ("location_dest_id.usage", "=", "customer"),
+                ("location_dest_id.usage", "!=", "internal"),
                 "&",
-                ("location_id.usage", "=", "customer"),
+                ("location_id.usage", "!=", "internal"),
                 ("location_dest_id.usage", "=", "internal"),
             ]
         )
         for line in lines:
-            sign = 1.0 if line.location_dest_id.usage == "customer" else -1.0
-            sold[line.product_id.id].append((line.date.date(), sign * line.quantity_product_uom))
+            day, quantity = line.date.date(), line.quantity_product_uom
+            leaving = line.location_id.usage == "internal"
+            moved[line.product_id.id].append((day, -quantity if leaving else quantity))
+            other = line.location_dest_id.usage if leaving else line.location_id.usage
+            if other == "customer":
+                sold[line.product_id.id].append((day, quantity if leaving else -quantity))
 
         states = {}
         for rule in self:
@@ -141,6 +148,7 @@ class StockWarehouseOrderpoint(models.Model):
                 client.daily_sales(sold[product.id], today),
                 rule.qty_to_order,
                 product.outgoing_qty,
+                client.empty_days(product.qty_available, moved[product.id], today),
             )
         return states
 

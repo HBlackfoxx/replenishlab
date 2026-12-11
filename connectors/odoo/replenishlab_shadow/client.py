@@ -17,6 +17,8 @@ import urllib.request
 LOCATION = "MAIN"
 """The server sees one stock location, as the extraction does."""
 SALES_DAYS = 28
+EMPTY_BELOW = 1e-6
+"""A closing stock at or below this is an empty shelf (rounding of units of measure)."""
 TIMEOUT_SECONDS = 20
 BATCH = 500
 
@@ -37,14 +39,17 @@ def item_state(
     recent_sales=(),
     erp_suggested_qty=None,
     committed=0.0,
+    recent_empty=(),
 ):
     """One item of a recommendation request.
 
     ``open_orders`` are ``(quantity, expected_date or None)`` pairs;
-    ``recent_sales`` are daily quantities, oldest first. ``committed`` is what
-    customers have ordered and not yet received: it counts against the stock,
-    as it does in Odoo's own forecast. Negative stock, which Odoo allows, is
-    sent as zero: the server reads stock on hand as what can be sold.
+    ``recent_sales`` are daily quantities, oldest first, and ``recent_empty``
+    says for the same days whether the day ended with nothing on hand (see
+    ``empty_days``). ``committed`` is what customers have ordered and not yet
+    received: it counts against the stock, as it does in Odoo's own forecast.
+    Negative stock, which Odoo allows, is sent as zero: the server reads stock
+    on hand as what can be sold.
     """
     state = {
         "item_id": item_id,
@@ -61,6 +66,8 @@ def item_state(
     }
     if erp_suggested_qty is not None:
         state["erp_suggested_qty"] = max(float(erp_suggested_qty), 0.0)
+    if recent_empty and len(recent_empty) == len(state["recent_sales"]):
+        state["recent_empty"] = [bool(empty) for empty in recent_empty]
     return state
 
 
@@ -156,6 +163,31 @@ def fallback_values(erp_qty, now, flag=FLAG_UNREACHABLE):
         "rl_recommendation_id": "",
         "rl_updated_at": now,
     }
+
+
+def empty_days(on_hand, moves, as_of, days=SALES_DAYS):
+    """Whether each of the ``days`` days before ``as_of`` ended with nothing on hand.
+
+    Oldest first, like ``daily_sales``. Odoo keeps no daily stock level, so it
+    is worked out backwards: the stock at the end of a day is the stock on
+    hand now, less everything that has moved since. ``moves`` are ``(date,
+    quantity)`` pairs of all that entered the stock (positive) or left it
+    (negative): receipts, deliveries, returns, scrap, inventory adjustments.
+
+    A day that ended empty sold what was there, not what was asked for; the
+    server needs to know, or it reads a shortage as falling demand.
+    """
+    since = [0.0] * (days + 1)
+    for day, quantity in moves:
+        back = min(max((as_of - day).days, 0), days + 1)
+        if back <= days:
+            since[back] += quantity
+    closing = float(on_hand) - since[0]
+    empty = []
+    for back in range(1, days + 1):
+        empty.append(closing <= EMPTY_BELOW)
+        closing -= since[back]
+    return empty[::-1]
 
 
 def daily_sales(moves, as_of, days=SALES_DAYS):

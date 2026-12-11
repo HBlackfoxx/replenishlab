@@ -439,8 +439,10 @@ the stock on hand and on order, is always ordered.
 on a forecast that follows the `recent_sales` the caller sends. A caller that
 knows on which of those days the shelf ended empty should send them as
 `recent_empty`: such a day sold what was there, not what was asked for, and
-without the mark a shortage reads as falling demand. The Odoo add-on does not
-send it yet, which is why this rule is not the default.
+without the mark a shortage reads as falling demand. The Odoo add-on sends
+it, worked out from the stock on hand and the stock moves of the last 28
+days. The rule is not the default: it has been measured on one public sales
+file only.
 
 Every recommendation and every decision goes to a log (`decisions.sqlite` in
 the served folder) with the state it was made in and no user name.

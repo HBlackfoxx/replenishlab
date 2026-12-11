@@ -1,6 +1,6 @@
 {
     "name": "ReplenishLab Shadow",
-    "version": "20.0.1.0.0",
+    "version": "20.0.1.1.0",
     "summary": "Order recommendations from a ReplenishLab policy server, beside Odoo's own",
     "description": """
 Shows, on the Replenishment screen, the quantity a ReplenishLab policy server

@@ -19,7 +19,8 @@ tried. Try it on a copy of your database first.
   recommendations), it sends each rule's figures to the server: stock on
   hand, what is on its way (confirmed receipts and requests for quotation),
   what is promised to customers and not yet delivered, the last 28 days of
-  deliveries, and Odoo's own quantity to order. The stock position it sends
+  deliveries with the days that ended with an empty shelf, and Odoo's own
+  quantity to order. The stock position it sends
   is the one Odoo's own forecast uses.
 - When a purchase order is approved, it sends the ordered quantities to the
   server's decision log, with the order number and no user name.
@@ -50,5 +51,12 @@ them: a product without one is `odoo-<id>`.
 
 - One stock location: stock on hand is the product's total over the company's
   internal locations.
+- The server must be of the same version as this module or newer: an older
+  one refuses the days that ended with an empty shelf, and every rule then
+  shows Odoo's own quantity.
+- Odoo keeps no daily stock level. The days that ended with an empty shelf
+  are worked out from the stock on hand today and the stock moves of the
+  last 28 days; a stock count entered late is dated when it was entered, so
+  the days before it may be marked wrongly.
 - The manifest names no licence, which is not chosen yet. Odoo then assumes
   LGPL-3 and logs a warning.

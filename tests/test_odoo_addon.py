@@ -83,12 +83,14 @@ def test_the_add_on_and_the_server_understand_each_other(
             recent_sales=client.daily_sales([(TODAY - dt.timedelta(days=1), 5.0)], TODAY),
             erp_suggested_qty=6,
             committed=2,
+            recent_empty=client.empty_days(3, [(TODAY - dt.timedelta(days=1), -5.0)], TODAY),
         ),
         client.item_state("not-calibrated", TODAY, on_hand=-2),  # Odoo allows negative stock
     ]
     assert states[1]["on_hand"] == 0
     assert (states[0]["backlog"], states[1]["backlog"]) == (2, 0)
     assert len(states[0]["open_orders"]) == 2
+    assert not any(states[0]["recent_empty"])
     with running(create_app(Server(recommender, log, token="s3cret"))) as url:
         answers = client.fetch_recommendations(url, "s3cret", states)
         assert set(answers) == {"poisson-p4-L1", "not-calibrated"}
@@ -144,6 +146,41 @@ def test_daily_sales_cover_the_days_before_today(client: Any) -> None:
     sales = client.daily_sales(moves, TODAY, days=5)
     assert sales == [0.0, 0.0, 0.0, 0.0, 6.0]
     assert len(client.daily_sales([], TODAY)) == client.SALES_DAYS
+
+
+def test_empty_days_are_worked_out_backwards_from_the_stock_today(client: Any) -> None:
+    """Odoo keeps no daily stock level: today's stock less all that moved since."""
+
+    def ago(days: int) -> dt.date:
+        return TODAY - dt.timedelta(days=days)
+
+    moves = [
+        (ago(5), -6.0),  # sold the last six: the shelf is empty that evening
+        (ago(4), -0.0),
+        (ago(3), 10.0),  # a receipt
+        (ago(3), -2.0),
+        (ago(1), -8.0),  # sold out again
+        (TODAY, 5.0),  # received this morning: yesterday still ended empty
+        (ago(40), 99.0),  # too old to matter
+    ]
+    # Closing stock, oldest first: 6 (before the window), 0, 0, 8, 8, 0; today 5.
+    assert client.empty_days(5.0, moves, TODAY, days=5) == [True, True, False, False, True]
+    assert client.empty_days(5.0, moves, TODAY, days=6)[0] is False
+    # Negative stock, which Odoo allows, is an empty shelf too.
+    assert client.empty_days(-1.0, [], TODAY, days=2) == [True, True]
+    assert client.empty_days(3.0, [], TODAY) == [False] * client.SALES_DAYS
+
+    sales = client.daily_sales([(day, -quantity) for day, quantity in moves if quantity < 0], TODAY)
+    state = client.item_state(
+        "A", TODAY, 5.0, recent_sales=sales, recent_empty=client.empty_days(5.0, moves, TODAY)
+    )
+    assert len(state["recent_empty"]) == len(state["recent_sales"]) == client.SALES_DAYS
+    assert state["recent_empty"][-5:] == [True, True, False, False, True]
+    # Without the days, or with days that do not match the sales, nothing is sent.
+    assert "recent_empty" not in client.item_state("A", TODAY, 5.0, recent_sales=sales)
+    assert "recent_empty" not in client.item_state(
+        "A", TODAY, 5.0, recent_sales=sales, recent_empty=[True]
+    )
 
 
 # --------------------------------------------------------------------------- the source
