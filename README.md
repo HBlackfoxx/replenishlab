@@ -293,6 +293,11 @@ Data with sales but no purchase orders can still be used: write a
 in `replenishlab.yaml` (`calibration: {assumed_lead_time_days: 7}`). Every
 report then says that the lead time is an assumption.
 
+By default an item's demand level is the average of its history. With
+`calibration: {level: recent}` it is the level at the end of the history,
+which suits a tool that is fitted again every week or month; "Public data"
+below shows what that changes.
+
 ## Public data
 
 Real sales histories help to see how the policies behave on real demand
@@ -378,11 +383,42 @@ per day:
 - **About a third of the gap was the age of the fit.** Recorded cost over
   predicted cost falls from 5.0 to 3.9 with a monthly refit and 3.3 with a
   weekly one. A model fitted on all the history gives every
-  day the same weight, so a month of autumn hardly moves its level. A trend,
-  or a fit that weighs recent days more, is what is missing.
+  day the same weight, so a month of autumn hardly moves its level.
 
 The run takes three minutes without refits, six with the monthly ones and
 twenty-four with the weekly ones.
+
+With `calibration: {level: recent}` in `replenishlab.yaml`, the fit returns
+the level of demand **at the end of the history**, not its average: days
+weigh less the further back they lie (half as much every 30 days), and an
+item with few sales follows the movement of the whole catalogue unless its
+own sales clearly say otherwise. The same test again, recorded cost per day:
+
+| Policy | One fit: average / recent | Refit every 30 days | Refit every 7 days |
+|---|---|---|---|
+| Newsvendor rule, tuned | 1,139 / 1,170 | 956 / 853 | 875 / 749 |
+| Newsvendor rule following recent sales, tuned | 720 / 733 | 702 / 717 | 665 / 691 |
+| Base-stock, tuned | 1,126 / 1,155 | 939 / 842 | 865 / 740 |
+| Capped base-stock, tuned | 1,277 / 1,337 | 1,087 / 935 | 963 / 791 |
+| Odoo reordering rule, tuned | 805 / 790 | 801 / 788 | 797 / 717 |
+
+- **Refitted, the rules with a fixed level cost 11% to 18% less with the
+  recent level.** Fitted once, it changes nothing: at the cut the recent
+  level was the average one, because the autumn had not begun.
+- **The rule that already follows recent sales gains nothing**, and stays
+  the cheapest in every column.
+- **A trend was tried first and is not built.** A slope fitted per item on
+  the months before, and continued, predicted the next 30 days worse than a
+  plain average of recent days.
+- **Every remedy here follows demand; none sees it coming.** Refitted every
+  week at the recent level, the rules still cost about 2.8 times what the
+  models predict. The autumn of a gift retailer, seen for the first time,
+  cannot be learned from the nine months before it. A second year of
+  history could teach it; this file holds one.
+
+The setting is off by default: it has been measured on this one file, and a
+profile that describes the end of a history compares badly with the
+history's earlier days, so the in-sample rows of the report say less.
 
 The whole catalogue (2,186 items fitted, twenty-four minutes) says the same.
 The fixed-level rules cost about 1.4 times the prediction on the fitted
@@ -393,7 +429,7 @@ and 1,908 for Odoo's rule.
 The report states the factor itself, at the top of its limits. The simulator
 cannot be validated on this file (no stock levels, no stated rule), and the
 report says "unvalidated" throughout. What this example shows is the tool on
-real demand, and what it still lacks: a forecast that follows recent sales.
+real demand, and what it still lacks: a season it has seen before.
 
 ## An external benchmark
 
