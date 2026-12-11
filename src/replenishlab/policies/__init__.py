@@ -24,6 +24,7 @@ from replenishlab.policies.exact import (
 )
 from replenishlab.policies.explain import Explanation, explain
 from replenishlab.policies.odoo import OdooPurchaseSuggestion, OdooReorderingRule, odoo_levels
+from replenishlab.policies.sensing import Sensing
 from replenishlab.policies.tuning import TuneSettings, TuningResult, tune, tune_policy
 
 __all__ = [
@@ -44,6 +45,7 @@ __all__ = [
     "PositionTablePolicy",
     "ProjectedInventoryLevel",
     "ReorderPointFixedQty",
+    "Sensing",
     "SmallInstanceError",
     "TablePolicy",
     "TunablePolicy",

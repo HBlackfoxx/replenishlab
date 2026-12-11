@@ -24,7 +24,7 @@ import numpy as np
 import numpy.typing as npt
 
 from replenishlab.sim.constraints import RoundingMode, apply_constraints, violates_constraints
-from replenishlab.sim.demand import Calendar, day_of_year
+from replenishlab.sim.demand import Calendar, day_of_year, ordinary_demand
 from replenishlab.sim.profile import ItemBatch, protection_interval_forecast, safety_factor
 from replenishlab.sim.scenarios import Streams
 
@@ -77,6 +77,8 @@ class Observation:
     _pipeline: FloatArray = field(repr=False)
     _sales: FloatArray | None = field(repr=False, default=None)
     received: FloatArray | None = None
+    _expected: FloatArray | None = field(repr=False, default=None)
+    _empty: BoolArray | None = field(repr=False, default=None)
     weekday: int = 0
     day_of_year: int = 0
 
@@ -119,6 +121,28 @@ class Observation:
             return np.zeros(len(self.on_hand))
         days = (self.day - 1 - np.arange(seen)) % length
         return np.asarray(self._sales[:, days].sum(axis=1) / seen, dtype=np.float64)
+
+    def recent(self, window: int) -> tuple[FloatArray, FloatArray, BoolArray]:
+        """The last ``window`` days: sales, what the model expected, and empty shelves.
+
+        Three arrays with one column per day, the most recent first; fewer
+        columns at the very start of a run. Comparing sales with what the
+        demand model expected of an ordinary day (occasional large orders
+        apart) tells whether demand has moved away from the fitted level. The
+        third array marks the days that ended with nothing on hand: their
+        sales are only a lower bound on demand.
+        """
+        if self._sales is None or self._expected is None:
+            raise RuntimeError("this controller did not ask for a sales history (history_days)")
+        length = self._sales.shape[1]
+        if window > length:
+            raise ValueError(f"window of {window} days exceeds the history kept ({length})")
+        days = (self.day - 1 - np.arange(min(window, self.day))) % length
+        sold = self._sales[:, days]
+        empty = (
+            np.zeros(sold.shape, dtype=np.bool_) if self._empty is None else self._empty[:, days]
+        )
+        return sold, self._expected[:, days], empty
 
 
 class Controller(Protocol):
@@ -386,6 +410,15 @@ class Simulation:
 
         self.history = max(int(history_days), 0)
         self.past_sales = np.zeros((rows, self.history)) if self.history else None
+        # Beside the sales of the last days, what the demand models expected for them.
+        self.past_expected = np.zeros((rows, self.history)) if self.history else None
+        self.past_empty = np.zeros((rows, self.history), dtype=np.bool_) if self.history else None
+        # One row per item, not per scenario: what an ordinary day was expected to sell.
+        self._daily_mean = (
+            np.stack([ordinary_demand(p.demand).mean(calendar) for p in batch.profiles])
+            if self.history
+            else None
+        )
         self.totals = {name: np.zeros(rows) for name in _TOTALS}
         self.record = record
         self.records: dict[str, FloatArray] = (
@@ -456,6 +489,8 @@ class Simulation:
             days_since_stockout=self.since_stockout,
             _pipeline=self.expected,
             _sales=self.past_sales,
+            _expected=self.past_expected,
+            _empty=self.past_empty,
             received=self._received,
             weekday=int(self._weekday[day]),
             day_of_year=int(self._day_of_year[day]),
@@ -535,6 +570,10 @@ class Simulation:
         self.since_stockout = np.where(stockout, 0.0, self.since_stockout + 1.0)
         if self.past_sales is not None:
             self.past_sales[:, day % self.history] = sold
+        if self.past_expected is not None and self._daily_mean is not None:
+            self.past_expected[:, day % self.history] = self._daily_mean[:, day][batch.item_index]
+        if self.past_empty is not None:
+            self.past_empty[:, day % self.history] = on_hand <= 0
 
         # Cost.
         holding_today = batch.holding_cost * on_hand

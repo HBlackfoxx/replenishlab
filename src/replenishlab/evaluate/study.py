@@ -34,7 +34,10 @@ from replenishlab.policies import (
     OdooReorderingRule,
     Policy,
     ReorderPointFixedQty,
+    Sensing,
     TunablePolicy,
+    TuningResult,
+    tune,
     tune_policy,
 )
 from replenishlab.sim import (
@@ -50,6 +53,7 @@ FloatArray = npt.NDArray[np.float64]
 BoolArray = npt.NDArray[np.bool_]
 
 TUNABLE: dict[str, type[TunablePolicy]] = {
+    "newsvendor_tuned": Newsvendor,
     "base_stock": BaseStock,
     "capped_base_stock": CappedBaseStock,
     "min_max": MinMax,
@@ -62,8 +66,14 @@ UNTUNED: dict[str, Callable[[], Policy]] = {
     "odoo_rule_default": OdooReorderingRule,
     "odoo_suggest_default": OdooPurchaseSuggestion,
 }
+SENSING = "sensing_newsvendor"
+"""The newsvendor rule on a forecast that follows recent sales, its safety factor
+tuned with that forecast."""
+
 LABELS = {
     "newsvendor": "Newsvendor rule (analytic)",
+    "newsvendor_tuned": "Newsvendor rule, tuned",
+    SENSING: "Newsvendor rule following recent sales, tuned",
     "base_stock": "Base-stock, tuned",
     "capped_base_stock": "Capped base-stock, tuned",
     "min_max": "Min/max (s,S), tuned",
@@ -122,10 +132,29 @@ def default_policies(profiles: Sequence[ItemProfile]) -> tuple[str, ...]:
     The min/max rule is added when an item has a fixed order cost or a minimum
     order quantity, the settings it is made for.
     """
-    names = ["newsvendor", "base_stock", "capped_base_stock", "odoo_rule"]
+    names = [
+        "newsvendor",
+        "newsvendor_tuned",
+        SENSING,
+        "base_stock",
+        "capped_base_stock",
+        "odoo_rule",
+    ]
     if any(profile.fixed_order_cost > 0 or profile.moq > 0 for profile in profiles):
         names.append("min_max")
     return tuple(names)
+
+
+def sensing_newsvendor(theta: FloatArray) -> Policy:
+    """The newsvendor rule with given safety factors, on a forecast that follows sales."""
+    return Sensing(Newsvendor.from_theta(theta))
+
+
+def tune_named(name: str, profiles: Sequence[ItemProfile], scenarios: ScenarioSet) -> TuningResult:
+    """Tune one of the named classical policies on a scenario set."""
+    if name == SENSING:
+        return tune(sensing_newsvendor, Newsvendor.tuning_space(profiles), profiles, scenarios)
+    return tune_policy(TUNABLE[name], profiles, scenarios)
 
 
 def cost_scale(profiles: Sequence[ItemProfile]) -> FloatArray:
@@ -249,9 +278,11 @@ def run_study(
     if not items:
         raise ValueError("nothing to evaluate: no item")
     names = list(config.policies if config.policies is not None else default_policies(items))
-    unknown = [name for name in names if name not in TUNABLE and name not in UNTUNED]
+    unknown = [
+        name for name in names if name not in TUNABLE and name not in UNTUNED and name != SENSING
+    ]
     if unknown:
-        known = ", ".join([*UNTUNED, *TUNABLE])
+        known = ", ".join([*UNTUNED, *TUNABLE, SENSING])
         raise ValueError(f"unknown policy name(s): {', '.join(unknown)}; known: {known}")
     outside = None if outside_range is None else np.asarray(outside_range, dtype=np.bool_)
     needs_fallback = bool(learned) and outside is not None and bool(outside.any())
@@ -269,10 +300,10 @@ def run_study(
     outcomes: dict[str, Outcome] = {}
     for name in names:
         outcome = Outcome(name, "classical", LABELS[name], {})
-        if name in TUNABLE:
+        if name in TUNABLE or name == SENSING:
             say(f"tuning {LABELS[name]} on {len(items)} items ...")
             tick = time.perf_counter()
-            tuned = tune_policy(TUNABLE[name], items, tune_set)
+            tuned = tune_named(name, items, tune_set)
             policies[name] = tuned.policy
             outcome.tuning_item_days = tuned.item_days
             outcome.tuning_evaluations = tuned.evaluations

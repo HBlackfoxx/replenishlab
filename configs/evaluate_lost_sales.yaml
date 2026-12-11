@@ -22,9 +22,11 @@ items:
 #   - runs/seed-1/policy.pt
 #   - runs/seed-2/policy.pt
 
-# policies: [newsvendor, base_stock, capped_base_stock, odoo_rule]
-#                             # default: these four, plus min_max when an item has a fixed
-#                             # order cost or a minimum order quantity. Also available:
+# policies: [newsvendor, newsvendor_tuned, sensing_newsvendor, base_stock, capped_base_stock, odoo_rule]
+#                             # default: these six, plus min_max when an item has a fixed
+#                             # order cost or a minimum order quantity. sensing_newsvendor
+#                             # is the newsvendor rule on a forecast that follows recent
+#                             # sales. Also available:
 #                             # reorder_point_fixed_qty, odoo_suggest, odoo_rule_default,
 #                             # odoo_suggest_default
 scenarios: 32                 # test scenarios per item

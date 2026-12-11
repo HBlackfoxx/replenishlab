@@ -15,8 +15,9 @@ from dataclasses import asdict, dataclass
 
 import numpy as np
 
-from replenishlab.policies.base import Policy
+from replenishlab.policies.base import FloatArray, Policy
 from replenishlab.policies.classical import Newsvendor
+from replenishlab.policies.sensing import Sensing
 from replenishlab.sim import Observation, apply_constraints
 
 
@@ -27,6 +28,9 @@ class Explanation:
     ``target`` is the stock level the order aims at (position plus the raw
     order); ``safety_stock`` is the part of it above expected demand.
     ``reference_quantity`` is what the analytic newsvendor rule would order.
+    ``forecast_factor`` is what the policy multiplied the fitted forecast by to
+    follow recent sales (one for a policy that does not); ``expected_demand``
+    is the forecast after it.
     """
 
     item_id: str
@@ -42,6 +46,7 @@ class Explanation:
     backlog: float
     reference_quantity: float
     text: str
+    forecast_factor: float = 1.0
 
     def as_dict(self) -> dict[str, object]:
         return asdict(self)
@@ -63,6 +68,12 @@ def _sentence(e: Explanation, pack: float, moq: float, cap: float, reference: st
         f"{'plus' if e.safety_stock >= 0 else 'minus'} safety stock "
         f"{_amount(abs(e.safety_stock))}."
     )
+    followed = ""
+    if abs(e.forecast_factor - 1.0) > 0.005:
+        followed = (
+            f" Expected demand follows recent sales: {e.forecast_factor:.2f} times the "
+            "fitted forecast."
+        )
     if e.raw_quantity <= 0:
         # The policy asked for nothing, so there is no target to show: say what
         # the stock position already covers instead.
@@ -98,12 +109,12 @@ def _sentence(e: Explanation, pack: float, moq: float, cap: float, reference: st
                 why = "rounded to whole packs" if pack > 1 else "rounded to whole units"
             head += f" The rule asked for {_amount(e.raw_quantity)}, {why}."
     if reference is None:
-        return f"{head} {aim} {stock}."
+        return f"{head} {aim}{followed} {stock}."
     if abs(e.reference_quantity - e.quantity) < 1e-9:
         tail = f"{reference} would order the same."
     else:
         tail = f"{reference} would order {_amount(e.reference_quantity)}."
-    return f"{head} {aim} {stock}. {tail}"
+    return f"{head} {aim}{followed} {stock}. {tail}"
 
 
 def explain(
@@ -113,13 +124,17 @@ def explain(
     rows: Sequence[int] | None = None,
     reference: Policy | None = None,
     reference_name: str | None = "The classical rule",
+    forecast_factor: FloatArray | None = None,
 ) -> list[Explanation]:
     """Explain what ``policy`` recommends in the state ``observation`` shows.
 
     The policy must have been reset for the observation's batch. ``rows``
     selects rows of the batch (all by default); ``reference`` replaces the
     analytic newsvendor rule as the comparison, and ``reference_name`` is how
-    the sentence calls it (None: the sentence makes no comparison).
+    the sentence calls it (None: the sentence makes no comparison). A policy
+    that follows recent sales (``Sensing``) is explained with the forecast it
+    really used; ``forecast_factor`` gives that factor per row when the
+    quantities come from elsewhere.
     """
     batch = observation.batch
     classical = reference if reference is not None else Newsvendor()
@@ -134,6 +149,11 @@ def explain(
     quantity = final(raw)
     reference_quantity = final(np.asarray(classical.act(observation), dtype=np.float64))
     position = observation.position
+    if forecast_factor is None:
+        forecast_factor = (
+            policy.factor(observation) if isinstance(policy, Sensing) else np.ones(batch.size)
+        )
+    expected = observation.mu_pi * forecast_factor
     explanations = []
     for row in range(batch.size) if rows is None else rows:
         profile = batch.profiles[int(batch.item_index[row])]
@@ -144,14 +164,15 @@ def explain(
             quantity=float(quantity[row]),
             raw_quantity=float(raw[row]),
             target=target,
-            expected_demand=float(observation.mu_pi[row]),
-            safety_stock=target - float(observation.mu_pi[row]),
+            expected_demand=float(expected[row]),
+            safety_stock=target - float(expected[row]),
             protection_days=profile.protection_interval_days,
             on_hand=float(observation.on_hand[row]),
             on_order=float(observation.on_order[row]),
             backlog=float(observation.backlog[row]),
             reference_quantity=float(reference_quantity[row]),
             text="",
+            forecast_factor=float(forecast_factor[row]),
         )
         text = _sentence(
             draft, profile.pack_size, profile.moq, profile.max_order_qty, reference_name
