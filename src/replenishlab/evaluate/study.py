@@ -157,6 +157,13 @@ def tune_named(name: str, profiles: Sequence[ItemProfile], scenarios: ScenarioSe
     return tune_policy(TUNABLE[name], profiles, scenarios)
 
 
+def tuning_scenarios(config: StudyConfig) -> ScenarioSet:
+    """The scenario set a study tunes its classical policies on."""
+    return ScenarioSet(
+        "tune", config.seed, config.tune_scenarios, horizon_days=config.tune_horizon_days
+    )
+
+
 def cost_scale(profiles: Sequence[ItemProfile]) -> FloatArray:
     """h x sigma of demand over the protection interval: what "normalized" divides by."""
     return np.asarray([max(p.holding_cost * p.protection_interval_std, 1e-12) for p in profiles])
@@ -291,9 +298,7 @@ def run_study(
     if "newsvendor" not in names:
         names.insert(0, "newsvendor")  # the zero of the score scale
 
-    tune_set = ScenarioSet(
-        "tune", config.seed, config.tune_scenarios, horizon_days=config.tune_horizon_days
-    )
+    tune_set = tuning_scenarios(config)
     test_set = ScenarioSet("test", config.seed, config.scenarios, horizon_days=config.horizon_days)
 
     policies: dict[str, Policy] = {}
@@ -400,3 +405,35 @@ def run_study(
         evaluation_item_days=item_days,
         seconds=time.perf_counter() - started,
     )
+
+
+def retune(
+    study: Study,
+    profiles: Sequence[ItemProfile],
+    *,
+    progress: Callable[[str], None] | None = None,
+) -> dict[str, Policy]:
+    """The policies of a study for the same items known by newer profiles (FR-EVA-09).
+
+    ``profiles`` are the study's items in the same order. Every tuned policy
+    is tuned again on them, on the scenario set the study tuned on. The
+    others are kept: an analytic rule reads the profiles at each run, the
+    company's rule is what the company states, and a learned policy is the
+    same network, with the newly tuned rule for the items it must not serve.
+    """
+    items = tuple(profiles)
+    if len(items) != study.n_items:
+        raise ValueError(f"expected the {study.n_items} items of the study, got {len(items)}")
+    say = progress or (lambda message: None)
+    tune_set = tuning_scenarios(study.config)
+    policies: dict[str, Policy] = {}
+    for name, policy in study.policies.items():
+        if name in TUNABLE or name == SENSING:
+            say(f"tuning {LABELS[name]} again ...")
+            policies[name] = tune_named(name, items, tune_set).policy
+        else:
+            policies[name] = policy
+    for name, policy in policies.items():
+        if name.startswith("learned#") and isinstance(policy, Fallback):
+            policies[name] = Fallback(policy.primary, policies[FALLBACK], policy.use_fallback)
+    return policies

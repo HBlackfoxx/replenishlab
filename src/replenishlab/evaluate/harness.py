@@ -11,6 +11,7 @@ stress tests and the report come with milestone M5.
 
 from __future__ import annotations
 
+import datetime as dt
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -207,11 +208,64 @@ class Replay(Protocol):
     def censored(self) -> npt.NDArray[np.bool_]: ...
 
 
+@dataclass(frozen=True)
+class Refit:
+    """From ``date`` on, items are known by newer profiles (FR-EVA-09).
+
+    ``profiles`` holds them by item and location; an item without one keeps
+    the profile it had. ``policies`` builds each policy for the newer
+    profiles, by the names used in ``backtest``.
+    """
+
+    date: dt.date
+    profiles: Mapping[tuple[str, str], ItemProfile]
+    policies: Mapping[str, PolicyFactory]
+
+
+@dataclass(frozen=True)
+class Stage:
+    """A stretch of a replay served with one set of profiles, from ``day`` on.
+
+    ``policies`` is None for the stretch that keeps the replay's own
+    profiles: the policies are then the ones the caller gave.
+    """
+
+    day: int
+    profiles: tuple[ItemProfile, ...]
+    policies: Mapping[str, PolicyFactory] | None = None
+
+
+def stages(replay: Replay, refits: Sequence[Refit]) -> list[Stage]:
+    """The stretches of a replay, given the refits that fall before or inside it.
+
+    The first stage starts on day 0. A refit dated on the first day of the
+    replay or before it changes how the replay starts; one dated after its
+    last day is left out.
+    """
+    start, days = replay.streams.start_date, replay.streams.n_days
+    plan = [Stage(0, tuple(replay.profiles))]
+    for refit in sorted(refits, key=lambda one: one.date):
+        day = (refit.date - start).days
+        if day >= days:
+            continue
+        profiles = tuple(
+            refit.profiles.get((profile.item_id, profile.location_id), profile)
+            for profile in plan[-1].profiles
+        )
+        stage = Stage(max(day, 0), profiles, refit.policies)
+        if stage.day == plan[-1].day:
+            plan[-1] = stage
+        else:
+            plan.append(stage)
+    return plan
+
+
 def backtest(
     policies: Mapping[str, PolicyFactory],
     replays: Sequence[Replay],
     *,
     options: SimOptions | None = None,
+    refits: Sequence[Refit] = (),
 ) -> pd.DataFrame:
     """Run policies against a company's recorded history (FR-EVA-06).
 
@@ -225,15 +279,33 @@ def backtest(
     One history is one scenario: the differences between policies carry no
     confidence interval here. On stockout days the recorded demand is a lower
     bound; ``history_replays(..., fill_censored=True)`` gives the other bracket.
+
+    With ``refits`` the replay goes on through each of them: from its date
+    the items are known by the newer profiles and served by the policies
+    built for those, from the stock the policy has reached.
     """
     if not policies:
         raise ValueError("nothing to evaluate")
     rows: list[pd.DataFrame] = []
     for replay in replays:
-        batch = ItemBatch.from_profiles(replay.profiles)
-        for name, build in policies.items():
+        plan = stages(replay, refits)
+        batches = [ItemBatch.from_profiles(stage.profiles) for stage in plan]
+        for name in policies:
+            controllers = [
+                (policies if stage.policies is None else stage.policies)[name](stage.profiles)
+                for stage in plan
+            ]
             run = simulate(
-                batch, replay.streams, build(replay.profiles), start=replay.start, options=options
+                batches[0],
+                replay.streams,
+                controllers[0],
+                start=replay.start,
+                options=options,
+                refits={
+                    stage.day: (batches[number], controllers[number])
+                    for number, stage in enumerate(plan)
+                    if number > 0
+                },
             )
             rows.append(
                 pd.DataFrame(

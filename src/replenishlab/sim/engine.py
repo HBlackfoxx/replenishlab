@@ -17,6 +17,7 @@ An order with lead time L placed on day t can serve demand from day t + L on.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -443,6 +444,36 @@ class Simulation:
     def done(self) -> bool:
         return self.day >= self.n_days
 
+    def refit(self, batch: ItemBatch) -> None:
+        """From today on, know the same items by other profiles (FR-EVA-09).
+
+        Stock, orders under way and the sales history stay as they are. The
+        forecast comes from the new profiles, and so does what the demand
+        models expected of the days in the sales history: a controller that
+        compares recent sales with the expected compares them with the newest
+        fit, not with the one it replaced. Call it between two days.
+        """
+        if self._day_open:
+            raise RuntimeError("profiles change between two days, not during one")
+        if batch.size != self.rows or batch.n_scenarios != self.batch.n_scenarios:
+            raise ValueError(
+                f"the new batch has {batch.size} rows in {batch.n_scenarios} scenario(s), "
+                f"the run has {self.rows} in {self.batch.n_scenarios}"
+            )
+        self.batch = batch
+        self.forecast = protection_interval_forecast(
+            batch.profiles, self.streams.start_date, self.n_days
+        )
+        self.any_backlog = self.any_backlog or not bool(batch.lost_sales.all())
+        self.daily_review = bool((batch.review_period == 1).all())
+        if self.history and self.past_expected is not None:
+            calendar = Calendar.from_start(self.streams.start_date, self.n_days)
+            self._daily_mean = np.stack(
+                [ordinary_demand(p.demand).mean(calendar) for p in batch.profiles]
+            )
+            kept = np.arange(max(self.day - self.history, 0), self.day)
+            self.past_expected[:, kept % self.history] = self._daily_mean[:, kept][batch.item_index]
+
     def begin_day(self) -> bool:
         """Apply today's adjustments and receipts; say whether any row reviews today."""
         day = self.day
@@ -660,6 +691,7 @@ def simulate(
     start: SimState | None = None,
     record: bool = False,
     detailed: bool = False,
+    refits: Mapping[int, tuple[ItemBatch, Controller]] | None = None,
 ) -> Trajectory:
     """Run a controller on pre-sampled streams and return what it cost.
 
@@ -667,11 +699,21 @@ def simulate(
     day-by-day arrays are kept, which costs memory: use it for small runs.
     ``detailed=True`` also counts review cycles, order variability and
     constraint violations, for evaluation reports.
+
+    ``refits`` gives, by day, the profiles the items are known by from that
+    day on and the controller that takes over with them (FR-EVA-09). The run
+    itself goes on: stock, orders under way and the sales history are kept.
     """
+    later = dict(refits or {})
+    outside = [day for day in later if not 0 < day < streams.n_days]
+    if outside:
+        raise ValueError(f"refits on days {sorted(outside)}, outside 1 to {streams.n_days - 1}")
     run = Simulation(
         batch,
         streams,
-        history_days=controller.history_days,
+        history_days=max(
+            [controller.history_days, *(following.history_days for _, following in later.values())]
+        ),
         options=options,
         start=start,
         record=record,
@@ -679,6 +721,10 @@ def simulate(
     )
     controller.reset(batch)
     while not run.done:
+        if run.day in later:
+            batch, controller = later[run.day]
+            run.refit(batch)
+            controller.reset(batch)
         if run.begin_day():
             run.advance(controller.act(run.observation()))
         else:
