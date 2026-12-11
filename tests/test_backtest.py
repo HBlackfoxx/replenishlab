@@ -6,6 +6,8 @@ criteria S5, S6 and S8.
 
 from __future__ import annotations
 
+import dataclasses
+import datetime as dt
 import json
 from pathlib import Path
 
@@ -15,7 +17,7 @@ import pytest
 from typer.testing import CliRunner
 
 from replenishlab.adapters import AdapterError, convert, read_source
-from replenishlab.calibrate import calibrate
+from replenishlab.calibrate import calibrate, dataset_until, history_replays
 from replenishlab.cli import app
 from replenishlab.evaluate import StudyConfig, load_evaluate_config, run_backtest
 from replenishlab.evaluate.pipeline import company_rule, history_gap, recommended_policy
@@ -68,6 +70,8 @@ def test_backtest_turns_a_folder_into_every_report(run: Path) -> None:
     assert "from the dataset `tiny`" in markdown
     assert "**Twin " in markdown
     assert "### On the recorded history" in markdown
+    assert "The replay is in-sample" in markdown
+    assert "--holdout-days" in markdown
     assert "## Appendix: what a recommendation looks like" in markdown
     assert "The company's stated rule would order" in markdown
     assert "The item profiles are estimates from" in markdown
@@ -90,10 +94,13 @@ def test_backtest_report_holds_the_company_rule_and_both_history_brackets(run: P
     assert float(filled["fill_rate"]["company"]) <= 1.0
     assert len(data["explanations"]) >= 1
     assert sum(data["classes"].values()) == 12
-    # Beside each replay, what the simulation gives for the same items.
-    simulated = {row["policy"]: row["cost_per_day"]["value"] for row in data["headline"]}
-    for name, row in recorded.iterrows():
-        assert float(row["simulated_cost_per_day"]) == pytest.approx(simulated[str(name)])
+    # Beside each replay, what the fitted models give for the same items and days. On a
+    # company whose models are right the two are of the same order, whatever the policy
+    # (its own rule apart, which cannot lose a sale on recorded sales).
+    for name, row in filled.iterrows():
+        ratio = float(row["cost_per_day"]) / float(row["simulated_cost_per_day"])
+        assert 0.5 < ratio < 2.0, name
+    assert (recorded["simulated_cost_per_day"] > 0).all()
 
 
 def test_a_replay_far_from_the_simulation_is_named_in_the_limits() -> None:
@@ -112,6 +119,77 @@ def test_a_replay_far_from_the_simulation_is_named_in_the_limits() -> None:
     assert history_gap(history(100.0, company=900.0)) == pytest.approx(1.05)
     assert history_gap(None) is None
     assert history_gap(history(300.0).iloc[2:]) is None
+    # When days were held out, they are what counts.
+    held = history(100.0)
+    held.loc[len(held)] = ("newsvendor", "held out", 450.0, 100.0)
+    assert history_gap(held) == pytest.approx(4.5)
+
+
+def test_a_dataset_can_be_cut_at_a_day(company: Path, tmp_path: Path) -> None:
+    dataset = load_dataset(company)
+    orders = dataset.table("purchase_orders")
+    cut = dt.date(2025, 9, 30)
+    stamp = pd.Timestamp(cut)
+    crossing = int(((orders["order_date"] <= stamp) & (orders["receipt_date"] > stamp)).sum())
+    assert crossing > 0
+    earlier = dataset_until(dataset, cut, tmp_path / "cut")
+    assert earlier.name == dataset.name
+    assert earlier.table("demand")["date"].max() <= stamp
+    assert earlier.table("stock_snapshots")["date"].max() <= stamp
+    cut_orders = earlier.table("purchase_orders")
+    assert cut_orders["order_date"].max() <= stamp
+    # An order placed by then and received later was still open that evening.
+    assert int(cut_orders["receipt_date"].isna().sum()) >= crossing
+    assert cut_orders["receipt_date"].dropna().max() <= stamp
+    assert len(earlier.table("items")) == len(dataset.table("items"))
+    assert earlier.config == dataset.config
+
+
+def test_the_days_held_out_are_replayed_with_profiles_fitted_before(company: Path) -> None:
+    dataset = load_dataset(company)
+    everything = calibrate(dataset)
+    first = everything.series.n_days - 60
+    fitted = {
+        (item.item_id, item.location_id): dataclasses.replace(item.profile, holding_cost=123.0)
+        for item in everything.items[:8]
+    }
+    replays = history_replays(everything, not_before=first, profiles=fitted, min_days=14)
+    assert sum(len(replay.profiles) for replay in replays) == 8  # the others have no profile
+    for replay in replays:
+        assert replay.window.first == first
+        assert replay.streams.n_days == 60
+        assert replay.streams.start_date == everything.series.day(first)
+        assert all(profile.holding_cost == 123.0 for profile in replay.profiles)
+        rows = replay.window.rows
+        assert np.array_equal(replay.streams.demand, everything.series.sales[rows, first:])
+        # They start from the stock that was on record the evening before.
+        assert replay.start.on_hand.shape == (len(rows),)
+    assert history_replays(everything, not_before=first, min_days=90) == []
+
+
+def test_backtest_can_hold_the_last_days_out(company: Path, tmp_path: Path) -> None:
+    out = tmp_path / "run"
+    arguments = ["backtest", str(company), "--out", str(out), *QUICK, "--no-stress"]
+    result = runner.invoke(app, [*arguments, "--holdout-days", "60"])
+    assert result.exit_code == 0, result.output
+    assert "setting the last 60 days aside" in result.output
+    data = json.loads((out / "evaluation_report.json").read_text(encoding="utf-8"))
+    history = pd.DataFrame(data["history"])
+    assert {"recorded", "held out"} <= set(history["demand"])
+    held = history[history["demand"] == "held out"]
+    assert set(held["policy"]) == {row["policy"] for row in data["headline"]}
+    assert (held["cost_per_day"] > 0).all()
+    assert (held["simulated_cost_per_day"] > 0).all()
+    markdown = (out / "evaluation_report.md").read_text(encoding="utf-8")
+    assert '"Held out" is the test that counts' in markdown
+    assert "The last 60 days of the history were set aside" in markdown
+    # The profiles written are those fitted before the cut.
+    calibration = json.loads((out / "calibration_report.json").read_text(encoding="utf-8"))
+    assert calibration["history"]["days"] <= 730 - 60
+
+    too_much = runner.invoke(app, [*arguments, "--holdout-days", "700"])
+    assert too_much.exit_code == 2
+    assert "leaves fewer than 180 days to fit on" in too_much.output
 
 
 def test_backtest_repeats_with_the_same_seed(company: Path, run: Path, tmp_path: Path) -> None:

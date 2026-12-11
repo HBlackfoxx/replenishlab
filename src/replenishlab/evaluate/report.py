@@ -621,13 +621,14 @@ def render_markdown(study: Study, context: ReportContext) -> str:
     if context.history is not None and not context.history.empty:
         frame = context.history
         both = bool((frame["demand"] == "filled").any())
+        held = bool((frame["demand"] == "held out").any())
         lines.extend(
             [
                 "### On the recorded history",
                 "",
                 "The same policies replayed against the demand and lead times that were "
-                "recorded, from the recorded stock, next to what the simulation gives for "
-                "the same items. "
+                "recorded, from the recorded stock, next to what the fitted models give for "
+                "the same items, days and starting stock. "
                 + (
                     '"Recorded" uses the sales as they are, which favours the company\'s own '
                     'rule: a sale it lost is not in the data. "Filled" gives each stockout '
@@ -636,10 +637,18 @@ def render_markdown(study: Study, context: ReportContext) -> str:
                     else "No stockout day is known in this data, so the sales are replayed as "
                     "they are. "
                 )
-                + "One history is one scenario: no confidence interval. The replay is "
-                "in-sample: the policies were tuned on models fitted to this same history, so "
-                "it shows whether the simulated costs and ranking hold on what happened, not "
-                "how the policies would do on a year not yet seen."
+                + "One history is one scenario: no confidence interval. "
+                + (
+                    '"Held out" is the test that counts: the last days of the history, which '
+                    "neither the fitted models nor the tuning had seen. The other rows are "
+                    "in-sample, on the days the models were fitted to."
+                    if held
+                    else "The replay is in-sample: the policies were tuned on models fitted "
+                    "to this same history, so it shows whether the simulated costs and "
+                    "ranking hold on what happened, not how the policies would do on days "
+                    "not yet seen. `backtest --holdout-days N` sets the last N days aside "
+                    "for that."
+                )
                 + (
                     " The learned policy is represented by its first training run."
                     if len(study.runs) > 1
@@ -654,7 +663,7 @@ def render_markdown(study: Study, context: ReportContext) -> str:
                     "Policy",
                     "Demand",
                     "Cost per day",
-                    "Simulated, same items",
+                    "Simulated, same items and days",
                     "Fill rate",
                     "Average stock (units)",
                 ],

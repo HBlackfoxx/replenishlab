@@ -7,6 +7,7 @@ from replenishlab.calibrate.calibration import (
     calibrate,
 )
 from replenishlab.calibrate.demand import DemandFit, fit_counts, fit_item, seasonal_factors
+from replenishlab.calibrate.holdout import dataset_until
 from replenishlab.calibrate.lead_time import LeadTimeFit, fit_lead_times, kaplan_meier
 from replenishlab.calibrate.replay import (
     HistoryReplay,
@@ -44,6 +45,7 @@ __all__ = [
     "calibrate",
     "check_dynamics",
     "check_policy",
+    "dataset_until",
     "fit_counts",
     "fit_item",
     "fit_lead_times",

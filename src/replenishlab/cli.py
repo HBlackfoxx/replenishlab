@@ -380,6 +380,15 @@ def backtest(
     stress: Annotated[
         bool, typer.Option("--stress/--no-stress", help="Run the stress suite.")
     ] = True,
+    holdout_days: Annotated[
+        int,
+        typer.Option(
+            "--holdout-days",
+            min=0,
+            help="Set the last N days of the history aside: fit and tune on the days "
+            "before, then replay the N days as a test nothing has seen.",
+        ),
+    ] = 0,
 ) -> None:
     """From a data folder to the full report: validate, calibrate, evaluate, replay history.
 
@@ -408,7 +417,13 @@ def backtest(
         stress=stress,
     )
     try:
-        result = run_backtest(dataset, settings, learned=policy or (), progress=typer.echo)
+        result = run_backtest(
+            dataset,
+            settings,
+            learned=policy or (),
+            holdout_days=holdout_days,
+            progress=typer.echo,
+        )
     except ImportError as error:
         raise _needs_torch(error) from error
     except (CalibrationError, EvaluationError) as error:

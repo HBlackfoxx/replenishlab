@@ -11,6 +11,9 @@ history, in one call.
 
 from __future__ import annotations
 
+import dataclasses
+import datetime as dt
+import tempfile
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,8 +26,10 @@ from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 
 from replenishlab.calibrate import (
     Calibration,
+    HistoryReplay,
     TwinReport,
     calibrate,
+    dataset_until,
     history_replays,
     load_profiles,
     validate_twin,
@@ -36,7 +41,7 @@ from replenishlab.evaluate.suites import SUITES
 from replenishlab.policies import CompanyPolicy, Fallback, Newsvendor, Policy, explain
 from replenishlab.schema import ConfigError, Dataset, Verdict
 from replenishlab.schema.config import format_validation_error, read_yaml_mapping
-from replenishlab.sim import ItemBatch, ItemProfile, Simulation
+from replenishlab.sim import ItemBatch, ItemProfile, ScenarioSet, Simulation, simulate
 
 BoolArray = npt.NDArray[np.bool_]
 
@@ -44,6 +49,12 @@ EXPLAINED_ITEMS = 5
 EXPLAIN_AFTER_DAYS = 60
 HISTORY_GAP = 1.5
 """A replay that costs this many times the simulation, or its inverse, goes to the limits."""
+REPLAY_SCENARIOS = 16
+HELD_OUT = "held out"
+HOLDOUT_MIN_DAYS = 14
+"""A held-out replay needs at least this many days."""
+HOLDOUT_MIN_FIT_DAYS = 180
+"""And at least this many days must be left to fit on."""
 
 
 class EvaluationError(ValueError):
@@ -215,13 +226,60 @@ def _item_index(study: Study, profiles: Sequence[ItemProfile]) -> npt.NDArray[np
     return np.asarray([position[p.item_id, p.location_id] for p in profiles], dtype=np.int64)
 
 
-def replay_history(study: Study, calibration: Calibration, seed: int) -> pd.DataFrame | None:
-    """Every policy of a study against the recorded history, under both demand brackets.
+def simulated_replays(
+    study: Study, replays: Sequence[HistoryReplay], seed: int
+) -> dict[str, float]:
+    """What the fitted models give for the items, days and starting stock of some replays.
 
-    One row per policy and bracket: summed cost per day, fill rate in units,
-    summed average stock, and what the simulation gave for the same items
-    (``simulated_cost_per_day``). The "filled" bracket is left out when no
-    stockout day is known. None when no item has enough history to replay.
+    Per policy, the cost per day summed over the items, averaged over
+    ``REPLAY_SCENARIOS`` scenarios drawn from the item profiles for the very
+    days of each replay. This, not the yearly average of the study, is what a
+    replay has to be compared with: it shares the season of the days replayed
+    and the stock they started from.
+    """
+    totals = dict.fromkeys(study.outcomes, 0.0)
+    for replay in replays:
+        drawn = ScenarioSet(
+            "replay",
+            seed,
+            REPLAY_SCENARIOS,
+            horizon_days=replay.streams.n_days,
+            warmup_days=0,
+            start_date=replay.streams.start_date,
+        ).sample(replay.profiles)
+        streams = dataclasses.replace(
+            drawn, lead_time=np.repeat(replay.streams.lead_time, REPLAY_SCENARIOS, axis=0)
+        )
+        streams._forecast = None
+        batch = ItemBatch.from_profiles(replay.profiles, REPLAY_SCENARIOS)
+        index = _item_index(study, replay.profiles)
+        for name in study.outcomes:
+            run = simulate(
+                batch,
+                streams,
+                study.policy(name).subset(index),
+                start=replay.start_for(REPLAY_SCENARIOS),
+            )
+            totals[name] += float(run.cost_per_day.sum()) / REPLAY_SCENARIOS
+    return totals
+
+
+def replay_history(
+    study: Study,
+    calibration: Calibration,
+    seed: int,
+    *,
+    held_out: tuple[Calibration, int] | None = None,
+) -> pd.DataFrame | None:
+    """Every policy of a study against the recorded history.
+
+    One row per policy and kind of replay: summed cost per day, fill rate in
+    units, summed average stock, and what the fitted models give for the same
+    items and days (``simulated_cost_per_day``). The kinds are "recorded" (the
+    sales as they are), "filled" (stockout days given the demand the model
+    expects; left out when no stockout day is known) and, with ``held_out``,
+    "held out": the days from a column of a later calibration on, which the
+    profiles of the study never saw. None when nothing can be replayed.
     """
 
     def factory(name: str) -> Callable[[Sequence[ItemProfile]], Policy]:
@@ -229,47 +287,57 @@ def replay_history(study: Study, calibration: Calibration, seed: int) -> pd.Data
         return lambda profiles: policy.subset(_item_index(study, profiles))
 
     factories = {name: factory(name) for name in study.outcomes}
-    position = {(p.item_id, p.location_id): row for row, p in enumerate(study.profiles)}
-    rows: list[dict[str, Any]] = []
-    brackets = [("recorded", False)]
+    kinds: list[tuple[str, list[HistoryReplay]]] = [
+        ("recorded", history_replays(calibration, seed=seed))
+    ]
     if calibration.censored.any():
-        brackets.append(("filled", True))
-    for bracket, fill in brackets:
-        replays = history_replays(calibration, seed=seed, fill_censored=fill)
+        kinds.append(("filled", history_replays(calibration, seed=seed, fill_censored=True)))
+    if held_out is not None:
+        later, first = held_out
+        fitted = {(p.item_id, p.location_id): p for p in study.profiles}
+        kinds.append(
+            (
+                HELD_OUT,
+                history_replays(
+                    later, seed=seed, not_before=first, profiles=fitted, min_days=HOLDOUT_MIN_DAYS
+                ),
+            )
+        )
+    rows: list[dict[str, Any]] = []
+    for kind, replays in kinds:
         if not replays:
-            return None
+            continue
         frame = backtest(factories, replays)
+        expected = simulated_replays(study, replays, seed)
         for name, outcome in study.outcomes.items():
             part = frame[frame["policy"] == name]
             demand = float(part["demand"].sum())
-            replayed = np.asarray(
-                [position[key] for key in zip(part["item_id"], part["location_id"], strict=True)],
-                dtype=np.int64,
-            )
             rows.append(
                 {
                     "policy": name,
                     "label": outcome.label,
-                    "demand": bracket,
+                    "demand": kind,
                     "items": len(part),
                     "cost_per_day": float(part["cost_per_day"].sum()),
-                    "simulated_cost_per_day": float(outcome.cost[replayed].mean(axis=1).sum()),
+                    "simulated_cost_per_day": expected[name],
                     "fill_rate": float(part["sales"].sum()) / demand if demand > 0 else None,
                     "average_stock": float(part["average_stock"].sum()),
                 }
             )
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows) if rows else None
 
 
 def history_gap(history: pd.DataFrame | None) -> float | None:
     """Cost on the recorded history over simulated cost, median over the policies.
 
-    The company's own rule is left out: on recorded sales it cannot lose a
-    sale, so its replay cost is low by construction.
+    On the held-out days when there are some, otherwise on the recorded
+    sales. The company's own rule is left out: on recorded sales it cannot
+    lose a sale, so its replay cost is low by construction.
     """
     if history is None or history.empty:
         return None
-    rows = history[(history["demand"] == "recorded") & (history["policy"] != "company")]
+    kind = HELD_OUT if (history["demand"] == HELD_OUT).any() else "recorded"
+    rows = history[(history["demand"] == kind) & (history["policy"] != "company")]
     rows = rows[rows["simulated_cost_per_day"] > 0]
     if rows.empty:
         return None
@@ -327,18 +395,39 @@ def run_backtest(
     config: StudyConfig,
     *,
     learned: Sequence[Path] = (),
+    holdout_days: int = 0,
     progress: Callable[[str], None] | None = None,
 ) -> Backtest:
     """Calibrate a dataset, validate the twin, evaluate, and replay the recorded history.
 
+    With ``holdout_days``, the last days of the history are set aside: the
+    profiles are fitted and the policies tuned on what came before, and the
+    days set aside are replayed as a test none of them has seen.
+
     Raises ``CalibrationError`` when the data cannot be calibrated and
-    ``EvaluationError`` when a policy file cannot be used.
+    ``EvaluationError`` when a policy file cannot be used or too little
+    history is left to fit on.
     """
     say = progress or (lambda message: None)
+    held_out: tuple[Calibration, int] | None = None
+    fitted_on = dataset
+    if holdout_days > 0:
+        say(f"setting the last {holdout_days} days aside ...")
+        everything = calibrate(dataset)
+        whole = everything.series
+        cut = whole.last_day - dt.timedelta(days=holdout_days)
+        if (cut - whole.first_day).days + 1 < HOLDOUT_MIN_FIT_DAYS:
+            raise EvaluationError(
+                f"setting {holdout_days} days aside leaves fewer than {HOLDOUT_MIN_FIT_DAYS} "
+                "days to fit on"
+            )
+        with tempfile.TemporaryDirectory() as folder:
+            fitted_on = dataset_until(dataset, cut, Path(folder))
+        held_out = (everything, (cut - whole.first_day).days + 1)
     say("calibrating ...")
-    calibration = calibrate(dataset)
+    calibration = calibrate(fitted_on)
     say("checking the simulator against the recorded history ...")
-    twin = validate_twin(calibration, dataset)
+    twin = validate_twin(calibration, fitted_on)
     profiles = calibration.profiles
     policies = load_learned(learned, profiles)
     company, stated = company_rule(dataset, profiles)
@@ -352,7 +441,7 @@ def run_backtest(
         progress=progress,
     )
     say("replaying the recorded history ...")
-    history = replay_history(study, calibration, config.seed)
+    history = replay_history(study, calibration, config.seed, held_out=held_out)
     note, sentences = sample_explanations(study, calibration, config.seed, company is not None)
 
     quality = dataset.quality
@@ -370,13 +459,21 @@ def run_backtest(
         "of stock cannot be told from a day without demand. Recorded sales were taken as "
         "demand, which understates it.",
     ]
-    gap = history_gap(history)
-    if gap is not None and not 1.0 / HISTORY_GAP <= gap <= HISTORY_GAP:
+    if held_out is not None:
         limits.insert(
             0,
-            f"On the recorded history the policies cost {gap:.1f} times what the simulation "
-            "gives for the same items. The fitted demand models miss something that was in "
-            "the real demand (a trend, a season seen only once, runs of busy days): "
+            f"The last {holdout_days} days of the history were set aside. The profiles here "
+            "were fitted on the days before, so they are a little older than profiles fitted "
+            "on everything would be.",
+        )
+    gap = history_gap(history)
+    if gap is not None and not 1.0 / HISTORY_GAP <= gap <= HISTORY_GAP:
+        where = "On the days set aside" if held_out is not None else "On the recorded history"
+        limits.insert(
+            0,
+            f"{where} the policies cost {gap:.1f} times what the fitted models give for the "
+            "same items and days. The models miss something that was in the real demand (a "
+            "trend, a season seen only once, large orders, runs of busy days): "
             + (
                 "the simulated costs are too low, and the ranking of the policies may not hold."
                 if gap > 1

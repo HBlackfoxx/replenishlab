@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -62,7 +63,11 @@ def _next_month_start(day: dt.date) -> dt.date:
 
 
 def history_windows(
-    calibration: Calibration, *, min_days: int = MIN_WINDOW_DAYS
+    calibration: Calibration,
+    *,
+    min_days: int = MIN_WINDOW_DAYS,
+    not_before: int | None = None,
+    keep: BoolArray | None = None,
 ) -> list[HistoryWindow]:
     """Group the calibrated items by the day their comparable history starts.
 
@@ -72,6 +77,10 @@ def history_windows(
     to the first day of the following month, so that a catalogue with many
     introduction dates gives a few windows, not hundreds. Items left with
     fewer than ``min_days`` days are not in any window.
+
+    ``not_before`` is a column of the series: no window starts before that
+    day, which is how the last part of a history is replayed on its own.
+    ``keep`` marks the items to include.
     """
     series = calibration.series
     days = series.n_days
@@ -82,6 +91,9 @@ def history_windows(
     for row in np.nonzero(start > earliest)[0].tolist():
         moved = _next_month_start(series.day(int(start[row])))
         start[row] = (moved - series.first_day).days
+    if not_before is not None:
+        start = np.maximum(start, not_before)
+    wanted = np.ones(series.n_items, dtype=np.bool_) if keep is None else keep
 
     lines = series.lines
     windows: list[HistoryWindow] = []
@@ -89,7 +101,7 @@ def history_windows(
         if days - first < min_days:
             continue
         for recorded in (True, False):
-            rows = np.nonzero((start == first) & (has_stock == recorded))[0]
+            rows = np.nonzero((start == first) & (has_stock == recorded) & wanted)[0]
             if rows.size == 0:
                 continue
             if not recorded:
@@ -159,6 +171,8 @@ def history_replays(
     seed: int = 0,
     min_days: int = MIN_WINDOW_DAYS,
     fill_censored: bool = False,
+    not_before: int | None = None,
+    profiles: Mapping[tuple[str, str], ItemProfile] | None = None,
 ) -> list[HistoryReplay]:
     """Build the replay of every window of a calibrated dataset.
 
@@ -168,16 +182,29 @@ def history_replays(
     it either. With ``fill_censored`` each stockout day gets the demand the
     fitted model expects given its sales (rounded for items counted in whole
     units). The two replays bracket the truth.
+
+    For an out-of-sample replay, ``not_before`` gives the first column to
+    replay and ``profiles`` the item profiles fitted on what came before it,
+    by item and location; items without one are left out.
     """
     series = calibration.series
     lines = series.lines
     replays: list[HistoryReplay] = []
-    for window in history_windows(calibration, min_days=min_days):
+    known = None
+    if profiles is not None:
+        known = np.asarray([key in profiles for key in series.keys], dtype=np.bool_)
+    windows = history_windows(calibration, min_days=min_days, not_before=not_before, keep=known)
+    for window in windows:
         rows, first, days = window.rows, window.first, window.days
-        profiles = tuple(calibration.items[int(row)].profile for row in rows)
+        fitted = tuple(
+            calibration.items[int(row)].profile
+            if profiles is None
+            else profiles[series.keys[int(row)]]
+            for row in rows
+        )
         lead_time = np.empty((rows.size, days), dtype=np.int64)
         for local, row in enumerate(rows.tolist()):
-            profile = profiles[local]
+            profile = fitted[local]
             rng = child_generator(seed, "replay lead time", profile.item_id, profile.location_id)
             cumulative = np.cumsum(np.asarray(profile.lead_time_pmf))
             draws = np.searchsorted(cumulative, rng.random(days), side="right")
@@ -200,7 +227,7 @@ def history_replays(
         if fill_censored:
             for local, row in enumerate(rows.tolist()):
                 expected = calibration.expected_demand(row)[first:]
-                if profiles[local].integer_units:
+                if fitted[local].integer_units:
                     expected = np.floor(expected + 0.5)
                 demand[local] = np.maximum(expected, demand[local])
         streams = Streams(
@@ -218,11 +245,11 @@ def history_replays(
             on_hand, pipeline = window.on_hand, window.pipeline
             backlog = window.backlog if window.backlog is not None else backlog
         else:
-            on_hand, pipeline = reference_stock(profiles), np.zeros((rows.size, 2))
+            on_hand, pipeline = reference_stock(fitted), np.zeros((rows.size, 2))
         replays.append(
             HistoryReplay(
                 window=window,
-                profiles=profiles,
+                profiles=fitted,
                 streams=streams,
                 start=SimState(on_hand=on_hand, backlog=backlog, pipeline=pipeline),
                 censored=calibration.censored[rows, first:],
