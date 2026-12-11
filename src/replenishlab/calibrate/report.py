@@ -27,6 +27,8 @@ _FLAG_MEANING = {
     "level that matters; its fit rests on the assumed shape of demand",
     "level_at_upper_bound": "the stockout correction hit its limit; treat the demand as unknown",
     "no_stockout_information": "no stockout flag and no snapshot: demand probably underestimated",
+    "large_orders": "a few days sold far more than ordinary demand explains: kept apart as "
+    "occasional large orders, drawn from the recorded ones",
     "no_uncensored_day": "every day of history was a stockout day",
     "fractional_units_on_grid": "sold by weight or volume: fitted on a fine grid of quantities",
     "unit_cost_assumed": "unit cost missing or zero: the dataset median was used",

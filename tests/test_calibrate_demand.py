@@ -25,8 +25,10 @@ from replenishlab.calibrate.demand import (
     seasonal_factors,
 )
 from replenishlab.calibrate.series import DailySeries, OrderLines
+from replenishlab.calibrate.store import model_from_dict, model_to_dict
 from replenishlab.sim import (
     FLAT,
+    BulkDemand,
     Calendar,
     HurdleDemand,
     NegativeBinomialDemand,
@@ -250,6 +252,101 @@ def test_heavier_tail_has_more_variance_for_the_same_data() -> None:
     heavier = heavier_tail(fit, sales, censored, np.ones(900))
     assert heavier.base_variance > 1.2 * fit.model.base_variance
     assert heavier.base_mean > fit.model.base_mean  # a longer tail hides more behind a stockout
+
+
+# --------------------------------------------------------------------------------------
+# Large orders
+# --------------------------------------------------------------------------------------
+
+
+def with_large_days(seed: int, sizes: tuple[float, ...], days: int = 365) -> np.ndarray:
+    """A steady seller (about 20 a day) with a few enormous days added."""
+    y = NegativeBinomialDemand(20.0, 5.0).sample(rng(seed), Calendar.from_start(START, days))
+    where = rng(seed + 100).choice(days, size=len(sizes), replace=False)
+    y[where] = sizes
+    return y
+
+
+def test_a_few_enormous_days_are_set_apart_as_large_orders() -> None:
+    sizes = (450.0, 600.0, 900.0, 1500.0)
+    y = with_large_days(21, sizes)
+    nothing = np.zeros(y.size, dtype=bool)
+    fit = fit_item(y, nothing, np.ones(y.size), FLAT, rng=rng())
+    assert fit.large_days == 4
+    assert fit.large_sizes == sizes
+    assert fit.large_share == pytest.approx(sum(sizes) / y.sum())
+    assert "large_orders" in fit.flags
+    model = fit.model
+    assert isinstance(model, BulkDemand)
+    assert model.probability == pytest.approx(4 / 365)
+    assert model.sizes == sizes
+    # The ordinary days are described as they are, not stretched to reach the large ones.
+    ordinary = model.regular
+    assert isinstance(ordinary, NegativeBinomialDemand)
+    assert ordinary.level == pytest.approx(20.0, rel=0.05)
+    assert ordinary.dispersion == pytest.approx(5.0, rel=0.35)
+    assert fit.fitted_mean == pytest.approx(y.mean(), rel=0.01)
+    # The same data without the component: the count is stretched and still misses them.
+    stretched = fit_counts(y, nothing, np.ones(y.size))
+    assert stretched.dispersion < 0.5 * ordinary.dispersion
+    draws = model.sample(rng(5), Calendar.from_start(START, 365), 400)
+    assert draws.max() == 1500
+    assert np.sort(draws, axis=1)[:, -3:].sum() / draws.sum() == pytest.approx(
+        np.sort(y)[-3:].sum() / y.sum(), rel=0.25
+    )
+
+
+def test_one_day_beyond_anything_the_model_allows_is_enough() -> None:
+    y = with_large_days(22, (2500.0,))
+    fit = fit_item(y, np.zeros(y.size, dtype=bool), np.ones(y.size), FLAT, rng=rng())
+    assert fit.large_days >= 1
+    assert 2500.0 in fit.large_sizes
+    assert isinstance(fit.model, BulkDemand)
+
+
+def test_a_record_day_just_above_the_usual_ones_stays_ordinary() -> None:
+    calendar = Calendar.from_start(START, 730)
+    flagged = 0
+    for seed in range(40):
+        y = NegativeBinomialDemand(20.0, 5.0).sample(rng(200 + seed), calendar)
+        fit = fit_item(y, np.zeros(730, dtype=bool), np.ones(730), FLAT, rng=rng())
+        flagged += fit.large_days > 0
+    assert flagged <= 2  # by design about one history in a hundred, per kind of evidence
+    # And an item whose "large" days are one day in ten has no exceptions: no component.
+    y = NegativeBinomialDemand(20.0, 5.0).sample(rng(7), calendar)
+    y[::10] = 400.0
+    often = fit_item(y, np.zeros(730, dtype=bool), np.ones(730), FLAT, rng=rng())
+    assert often.large_days == 0
+    assert not isinstance(often.model, BulkDemand)
+
+
+def test_a_slow_item_can_have_large_orders_too() -> None:
+    calendar = Calendar.from_start(START, 730)
+    y = HurdleDemand(0.15, 6.0, 3.0).sample(rng(31), calendar)
+    where = rng(32).choice(730, size=4, replace=False)
+    y[where] = (300.0, 400.0, 500.0, 800.0)
+    fit = fit_item(y, np.zeros(730, dtype=bool), np.ones(730), FLAT, rng=rng())
+    assert fit.family == "hurdle"
+    assert fit.large_days >= 4
+    assert {300.0, 400.0, 500.0, 800.0} <= set(fit.large_sizes)
+    model = fit.model
+    assert isinstance(model, BulkDemand)
+    assert isinstance(model.regular, HurdleDemand)
+    assert model.regular.size_mean == pytest.approx(6.0, rel=0.3)
+
+
+def test_large_orders_survive_storage_and_the_heavier_tail_refit() -> None:
+    y = with_large_days(23, (500.0, 700.0, 1200.0))
+    nothing = np.zeros(y.size, dtype=bool)
+    fit = fit_item(y, nothing, np.ones(y.size), FLAT, rng=rng())
+    assert isinstance(fit.model, BulkDemand)
+    assert model_from_dict(model_to_dict(fit.model)) == fit.model
+    heavier = heavier_tail(fit, y, nothing, np.ones(y.size))
+    assert isinstance(heavier, BulkDemand)
+    assert heavier.sizes == fit.model.sizes
+    assert heavier.regular.base_variance > fit.model.regular.base_variance
+    scaled = BulkDemand(ScaledDemand(NegativeBinomialDemand(8.0, 2.0), 0.25), 0.01, (40.5,))
+    assert model_from_dict(model_to_dict(scaled)) == scaled
 
 
 # --------------------------------------------------------------------------------------

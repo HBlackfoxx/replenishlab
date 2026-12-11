@@ -20,12 +20,14 @@ from scipy import stats
 
 from replenishlab.learn.features import average_demand_interval
 from replenishlab.sim import (
+    BulkDemand,
     DemandModel,
     HurdleDemand,
     ItemProfile,
     NegativeBinomialDemand,
     ScaledDemand,
     Seasonality,
+    ordinary_demand,
 )
 
 
@@ -74,7 +76,7 @@ def dispersion_ratio(profile: ItemProfile) -> float:
     sale beyond its first unit, which is the part the family draws this ratio
     for; how often a sale occurs is covered by the ADI.
     """
-    model = profile.demand
+    model = ordinary_demand(profile.demand)
     if isinstance(model, ScaledDemand):
         model = model.counts
     if isinstance(model, HurdleDemand):
@@ -258,6 +260,8 @@ class ItemFamily(BaseModel):
             outside.append("shortage_mode")
         if profile.integer_units != self.integer_units:
             outside.append("integer_units")
+        if isinstance(profile.demand, BulkDemand):
+            outside.append("occasional large orders (the family has none)")
         return RangeCheck(profile.item_id, profile.location_id, not outside, tuple(outside))
 
 

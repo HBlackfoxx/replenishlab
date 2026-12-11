@@ -22,6 +22,7 @@ from replenishlab.evaluate.suites import (
 )
 from replenishlab.policies import Newsvendor
 from replenishlab.sim import (
+    BulkDemand,
     HurdleDemand,
     ItemBatch,
     ItemProfile,
@@ -564,6 +565,9 @@ def test_items_outside_the_family_are_flagged_with_the_reason() -> None:
     assert family.check(odd_review).outside == ("review_period_days",)
     assert family.check(odd_review).as_dict()["in_training_range"] is False
     assert ItemFamily(constrained=True).check(with_fixed_cost).in_range
+    # No policy was trained on occasional large orders: such an item keeps a classical rule.
+    wholesale = dataclasses.replace(inside, demand=BulkDemand(inside.demand, 0.01, (300.0,)))
+    assert "occasional large orders" in family.check(wholesale).outside[-1]
 
 
 def test_range_check_of_a_saved_policy(trained: trainer_module.TrainingResult) -> None:

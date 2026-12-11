@@ -25,7 +25,14 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from replenishlab.sim import ItemBatch, ItemProfile, Observation, ScaledDemand, safety_factor
+from replenishlab.sim import (
+    ItemBatch,
+    ItemProfile,
+    Observation,
+    ScaledDemand,
+    ordinary_demand,
+    safety_factor,
+)
 from replenishlab.sim.torch_backend import TorchState, TorchStreams, calendar_features
 
 FEATURES_VERSION = 1
@@ -77,7 +84,7 @@ HISTORY_DAYS = 28
 
 def average_demand_interval(profile: ItemProfile) -> float:
     """ADI of the fitted model: one over the chance of a sale on a day at the base level."""
-    model = profile.demand
+    model = ordinary_demand(profile.demand)
     if isinstance(model, ScaledDemand):
         model = model.counts
     no_sale = float(model.pmf(1e-9)[0])

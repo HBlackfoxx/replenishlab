@@ -14,6 +14,7 @@ from typing import Any
 
 from replenishlab.provenance import current_provenance
 from replenishlab.sim import (
+    BulkDemand,
     DemandModel,
     HurdleDemand,
     ItemProfile,
@@ -35,6 +36,13 @@ def _infinite(value: Any) -> float:
 
 
 def model_to_dict(model: DemandModel) -> dict[str, object]:
+    if isinstance(model, BulkDemand):
+        return {
+            "family": "bulk",
+            "probability": model.probability,
+            "sizes": list(model.sizes),
+            "regular": model_to_dict(model.regular),
+        }
     if isinstance(model, ScaledDemand):
         return {"family": "scaled", "unit": model.unit, "counts": model_to_dict(model.counts)}
     season = {
@@ -61,6 +69,12 @@ def model_to_dict(model: DemandModel) -> dict[str, object]:
 
 def model_from_dict(data: dict[str, Any]) -> DemandModel:
     family = data.get("family")
+    if family == "bulk":
+        return BulkDemand(
+            model_from_dict(data["regular"]),
+            float(data["probability"]),
+            tuple(float(size) for size in data["sizes"]),
+        )
     if family == "scaled":
         return ScaledDemand(model_from_dict(data["counts"]), float(data["unit"]))
     season = Seasonality(

@@ -17,10 +17,11 @@ from dataclasses import dataclass
 
 import numpy as np
 import numpy.typing as npt
-from scipy import optimize, special
+from scipy import optimize, special, stats
 
 from replenishlab.calibrate.series import DailySeries
 from replenishlab.sim import (
+    BulkDemand,
     DemandModel,
     HurdleDemand,
     NegativeBinomialDemand,
@@ -63,6 +64,24 @@ FRACTIONAL_GRID_STEPS = 20.0
 """Items sold by weight: the typical sale is split into this many grid steps."""
 
 GOODNESS_LEVELS = (0.5, 0.9, 0.99)
+
+LARGE_DAY_QUANTILE = 0.999
+"""A day counts as large when it sold more than ordinary demand exceeds once in
+a thousand days."""
+
+LARGE_DAYS_SIGNIFICANCE = 0.01
+"""An item gets a large-order component only on evidence ordinary demand alone
+would give with at most this probability: more large days than chance allows
+(three in one year, four in two), or one day beyond anything the fitted model
+produces in a history of this length."""
+
+LARGE_DAYS_MAX_SHARE = 0.05
+"""At most this share of an item's days are set apart as large. Beyond that,
+the days are not exceptions and the ordinary model has to carry them."""
+
+LARGE_DAYS_ROUNDS = 3
+"""Ordinary demand is fitted again without the large days, which can reveal
+more of them; this many times at most."""
 
 _TINY_MEAN = 1e-12
 """Stand-in for a mean of zero (a weekday on which the company is closed)."""
@@ -394,7 +413,9 @@ class DemandFit:
     items counted in whole units; for others the model works on a grid of that
     step. ``observed`` and ``fitted`` are the mean, the share of days without a
     sale and the 50%, 90% and 99% quantiles of a day's sales: recorded on
-    ordinary days, and according to the model.
+    ordinary days, and according to the model. ``large_days`` is the number of
+    days set apart as large orders, ``large_share`` the share of the item's
+    units sold on them, and ``large_sizes`` what each of them sold.
     """
 
     model: DemandModel
@@ -412,6 +433,16 @@ class DemandFit:
     observed: tuple[float, ...]
     fitted: tuple[float, ...]
     flags: tuple[str, ...]
+    large_days: int = 0
+    large_share: float = 0.0
+    large_sizes: tuple[float, ...] = ()
+
+    @property
+    def large(self) -> tuple[float, tuple[float, ...]] | None:
+        """The chance and the sizes of a large order, or None when the item has none."""
+        if not self.large_sizes or not self.history_days:
+            return None
+        return self.large_days / self.history_days, self.large_sizes
 
     @property
     def censored_share(self) -> float:
@@ -437,14 +468,125 @@ def _summary(sample: FloatArray) -> tuple[float, ...]:
 
 
 def _build_model(
-    family: str, counts: CountFit, occurrence: float, seasonality: Seasonality, unit: float
+    family: str,
+    counts: CountFit,
+    occurrence: float,
+    seasonality: Seasonality,
+    unit: float,
+    large: tuple[float, tuple[float, ...]] | None = None,
 ) -> DemandModel:
+    """The demand model of a fit. ``large`` is the chance and the sizes of large orders."""
     model: DemandModel
     if family == "hurdle":
         model = HurdleDemand(occurrence, 1.0 + counts.level, counts.dispersion, seasonality)
     else:
         model = NegativeBinomialDemand(counts.level, counts.dispersion, seasonality)
-    return model if unit == 1.0 else ScaledDemand(model, unit)
+    if unit != 1.0:
+        model = ScaledDemand(model, unit)
+    return model if large is None else BulkDemand(model, large[0], large[1])
+
+
+def _count_quantile(mean: FloatArray, alpha: float, share: FloatArray | float) -> FloatArray:
+    """The ``share`` quantile of a count with the given mean and overdispersion."""
+    mean = np.maximum(mean, _TINY_MEAN)
+    if alpha <= 0:
+        return np.asarray(stats.poisson.ppf(share, mean), dtype=np.float64)
+    k = 1.0 / alpha
+    return np.asarray(stats.nbinom.ppf(share, k, k / (k + mean)), dtype=np.float64)
+
+
+def large_day_threshold(
+    family: str,
+    counts: CountFit,
+    occurrence: float,
+    factors: FloatArray,
+    quantile: float = LARGE_DAY_QUANTILE,
+) -> FloatArray:
+    """Per day, the quantity ordinary demand stays below with probability ``quantile``.
+
+    By default, what it exceeds once in a thousand days.
+    """
+    if family == "hurdle":
+        # A sale occurs with some chance; the size has to be that much rarer.
+        chance = np.maximum(np.minimum(1.0, occurrence * factors), _TINY_MEAN)
+        share = np.clip(1.0 - (1.0 - quantile) / chance, 0.0, 1.0 - 1e-12)
+        return 1.0 + _count_quantile(np.full(factors.shape, counts.level), counts.alpha, share)
+    return _count_quantile(counts.level * factors, counts.alpha, quantile)
+
+
+def _fit_family(
+    family: str, y: FloatArray, censored: BoolArray, factors: FloatArray
+) -> tuple[CountFit, float]:
+    """Fit one model form: the count, and for a hurdle the chance of a sale."""
+    if family == "hurdle":
+        chance, _ = fit_occurrence(y, censored, factors)
+        sold = y > 0
+        sizes = fit_counts(y[sold] - 1.0, censored[sold], np.ones(int(sold.sum())))
+        return sizes, chance
+    return fit_counts(y, censored, factors), 1.0
+
+
+def find_large_days(
+    family: str,
+    counts: CountFit,
+    occurrence: float,
+    y: FloatArray,
+    censored: BoolArray,
+    factors: FloatArray,
+) -> tuple[BoolArray, CountFit, float]:
+    """Set apart the days no ordinary demand explains, and fit ordinary demand without them.
+
+    Returns which days are large, and the count and the chance of a sale of
+    the ordinary days. No day is set apart without evidence that the fitted
+    model cannot explain the item's biggest days. Either there are more days
+    above the one-in-a-thousand level than chance gives (three in a year), or
+    one day lies beyond what the model would produce once in a hundred
+    histories of this length. A record day just above the usual ones proves
+    nothing and stays ordinary.
+    """
+    days = int(y.size)
+    none = np.zeros(days, dtype=np.bool_)
+    if days == 0:
+        return none, counts, occurrence
+    needed = int(stats.binom.isf(LARGE_DAYS_SIGNIFICANCE, days, 1.0 - LARGE_DAY_QUANTILE)) + 1
+    beyond = large_day_threshold(
+        family, counts, occurrence, factors, 1.0 - LARGE_DAYS_SIGNIFICANCE / days
+    )
+    extreme = bool((y > beyond).any())
+    large, kept_counts, kept_chance = none, counts, occurrence
+    for _ in range(LARGE_DAYS_ROUNDS):
+        found = (y > large_day_threshold(family, kept_counts, kept_chance, factors)) | large
+        count = int(found.sum())
+        enough = count >= needed or extreme
+        if not enough or count <= int(large.sum()) or count > LARGE_DAYS_MAX_SHARE * days:
+            break
+        large = found
+        kept_counts, kept_chance = _fit_family(family, y[~large], censored[~large], factors[~large])
+    return large, kept_counts, kept_chance
+
+
+def _choose_form(
+    y: FloatArray, censored: BoolArray, factors: FloatArray
+) -> tuple[float, float, str, str, CountFit, float]:
+    """Class of a series and the better of the two model forms for it.
+
+    Returns ADI, CV², the demand class, the form ("count" or "hurdle"), its
+    fitted count and the chance of a sale (one for a count).
+    """
+    adi, cv2 = classify(y, censored)
+    kind = demand_class(adi, cv2)
+    family, occurrence = "count", 1.0
+    counts = fit_counts(y, censored, factors)
+    if kind in ("intermittent", "lumpy"):
+        chance, chance_likelihood = fit_occurrence(y, censored, factors)
+        sold = y > 0
+        sizes = fit_counts(y[sold] - 1.0, censored[sold], np.ones(int(sold.sum())))
+        # Akaike's criterion: twice the parameters minus twice the log-likelihood.
+        as_hurdle = 2.0 * (1 + sizes.parameters) - 2.0 * (chance_likelihood + sizes.log_likelihood)
+        as_count = 2.0 * counts.parameters - 2.0 * counts.log_likelihood
+        if as_hurdle < as_count:
+            family, occurrence, counts = "hurdle", chance, sizes
+    return adi, cv2, kind, family, counts, occurrence
 
 
 def fit_item(
@@ -475,19 +617,21 @@ def fit_item(
         flags.append("fractional_units_on_grid")
     counts_y = y if unit == 1.0 else np.floor(y / unit + 0.5)
 
-    adi, cv2 = classify(counts_y, censored)
-    kind = demand_class(adi, cv2)
-    family, occurrence = "count", 1.0
-    counts = fit_counts(counts_y, censored, factors)
-    if kind in ("intermittent", "lumpy"):
-        chance, chance_likelihood = fit_occurrence(counts_y, censored, factors)
-        sold = counts_y > 0
-        sizes = fit_counts(counts_y[sold] - 1.0, censored[sold], np.ones(int(sold.sum())))
-        # Akaike's criterion: twice the parameters minus twice the log-likelihood.
-        as_hurdle = 2.0 * (1 + sizes.parameters) - 2.0 * (chance_likelihood + sizes.log_likelihood)
-        as_count = 2.0 * counts.parameters - 2.0 * counts.log_likelihood
-        if as_hurdle < as_count:
-            family, occurrence, counts = "hurdle", chance, sizes
+    adi, cv2, kind, family, counts, occurrence = _choose_form(counts_y, censored, factors)
+    large_days, counts, occurrence = find_large_days(
+        family, counts, occurrence, counts_y, censored, factors
+    )
+    large: tuple[float, tuple[float, ...]] | None = None
+    if large_days.any():
+        recorded = tuple(float(size) for size in np.sort(y[large_days]))
+        large = (float(large_days.mean()), recorded)
+        flags.append("large_orders")
+        # The class and the form describe the ordinary days: a few enormous days make a
+        # steady seller look lumpy and can tip the choice between the two forms.
+        ordinary = ~large_days
+        adi, cv2, kind, family, counts, occurrence = _choose_form(
+            counts_y[ordinary], censored[ordinary], factors[ordinary]
+        )
     if counts.at_bound:
         flags.append("level_at_upper_bound")
     if not informed:
@@ -495,12 +639,14 @@ def fit_item(
     if not (~censored).any():
         flags.append("no_uncensored_day")
 
-    model = _build_model(family, counts, occurrence, seasonality, unit)
+    model = _build_model(family, counts, occurrence, seasonality, unit, large)
     if family == "hurdle":
         fitted_mean = float(np.minimum(1.0, occurrence * factors).mean() * (1.0 + counts.level))
     else:
         fitted_mean = float(counts.level * factors.mean())
     fitted_mean *= unit
+    if large is not None:
+        fitted_mean = (1.0 - large[0]) * fitted_mean + large[0] * float(np.mean(large[1]))
 
     # Goodness of fit: recorded sales of ordinary days against draws from the model.
     draws: FloatArray
@@ -509,6 +655,11 @@ def fit_item(
         draws = occurs * (1.0 + _draw(rng, np.full((20, y.size), counts.level), counts.alpha))
     else:
         draws = _draw(rng, np.broadcast_to(counts.level * factors, (20, y.size)), counts.alpha)
+    draws = draws * unit
+    if large is not None:
+        drawn = rng.choice(np.asarray(large[1]), size=draws.shape)
+        draws = np.where(rng.random(draws.shape) < large[0], drawn, draws)
+    sold_total = float(y.sum())
     return DemandFit(
         model=model,
         demand_class=kind,
@@ -523,8 +674,11 @@ def fit_item(
         counts=counts,
         occurrence=occurrence,
         observed=_summary(y[~censored]),
-        fitted=_summary(draws.reshape(-1) * unit),
+        fitted=_summary(draws.reshape(-1)),
         flags=tuple(flags),
+        large_days=int(large_days.sum()),
+        large_share=float(y[large_days].sum()) / sold_total if sold_total > 0 else 0.0,
+        large_sizes=() if large is None else large[1],
     )
 
 
@@ -582,4 +736,6 @@ def heavier_tail(
         )
     else:
         refit = fit_counts(counts_y, censored, factors, alpha=alpha)
-    return _build_model(fit.family, refit, fit.occurrence, fit.model.seasonality, fit.unit)
+    return _build_model(
+        fit.family, refit, fit.occurrence, fit.model.seasonality, fit.unit, fit.large
+    )

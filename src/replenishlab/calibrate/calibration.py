@@ -42,6 +42,7 @@ from replenishlab.sim import (
     ItemProfile,
     ScaledDemand,
     child_generator,
+    ordinary_demand,
     safety_factor,
 )
 
@@ -97,6 +98,8 @@ class CalibratedItem:
             "cv2": fit.cv2,
             "history_days": fit.history_days,
             "censored_share": fit.censored_share,
+            "large_order_days": fit.large_days,
+            "large_order_share": fit.large_share,
             "sales_per_day": fit.naive_mean,
             "fitted_mean_daily_demand": fit.fitted_mean,
             "std_daily_demand": profile.std_daily_demand,
@@ -207,7 +210,7 @@ def _reference_level(profile: ItemProfile) -> float:
 
 def _daily_quantile(profile: ItemProfile, share: float) -> float:
     """The ``share`` quantile of a day's demand at the base level."""
-    model, unit = profile.demand, 1.0
+    model, unit = ordinary_demand(profile.demand), 1.0
     if isinstance(model, ScaledDemand):
         unit, model = model.unit, model.counts
     cumulative = np.cumsum(model.pmf())
