@@ -37,6 +37,10 @@ Without this band a steady item pays for the wobble of its own sales."""
 LARGE_DAY_SPREADS = 4.0
 """A day's sales count towards the factor up to this many standard deviations
 above what was expected: one enormous order is not a new level of demand."""
+LARGE_DAY_FACTOR = 2.0
+"""And always up to this many times what was expected. For a fast and steady
+seller four standard deviations are a few percent of a day, and without this
+a level that has really moved would be cut back as if it were a large order."""
 
 
 class Sensing(Policy):
@@ -88,7 +92,10 @@ class Sensing(Policy):
         if sold.shape[1] == 0:
             return np.ones(sold.shape[0])
         index = self._index[:, None]
-        ceiling = expected + LARGE_DAY_SPREADS * np.sqrt(index * expected) + 1.0
+        ceiling = np.maximum(
+            expected + LARGE_DAY_SPREADS * np.sqrt(index * expected) + 1.0,
+            LARGE_DAY_FACTOR * expected,
+        )
         telling = ~empty | (sold > expected)
         counted = np.where(telling, np.minimum(sold, ceiling), 0.0).sum(axis=1)
         awaited = np.where(telling, expected, 0.0).sum(axis=1)

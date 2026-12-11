@@ -81,6 +81,17 @@ def test_one_enormous_day_is_not_a_new_level() -> None:
     assert factor(sales) == 1.0
 
 
+def test_a_fast_steady_seller_that_moved_is_not_taken_for_large_orders() -> None:
+    # Four hundred a day, Poisson: four standard deviations are a fifth of a day's sales.
+    fast = ItemProfile("F", NegativeBinomialDemand(400.0), constant_lead_time(2), 1.0, 10.0)
+    batch = ItemBatch.from_profiles([fast], 1)
+    history = np.full((1, WINDOW_DAYS), 800.0)
+    observation = snapshot_observation(batch, TODAY, on_hand=[0.0], sales=history)
+    policy = Sensing(Newsvendor())
+    policy.reset(batch)
+    assert float(policy.factor(observation)[0]) == pytest.approx(2.0, abs=0.01)
+
+
 def test_days_with_an_empty_shelf_cannot_lower_the_forecast() -> None:
     # A shelf empty for four weeks sold little: that says nothing about demand.
     assert factor(0.0, empty=True) == 1.0
