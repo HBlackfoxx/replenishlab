@@ -9,7 +9,8 @@
 > been checked on synthetic companies and run on one public sales file,
 > where the rule whose forecast follows recent sales is the cheapest on
 > held-out days and every rule still costs several times what the fitted
-> models predict (see "Public data"); never on a real company's full export.
+> models predict, refitted every week or not (see "Public data"); never on a
+> real company's full export.
 > A policy server and an Odoo add-on exist; the add-on runs on Odoo 20 and
 > has been tried on a demo database only.
 
@@ -127,7 +128,12 @@ tuned classical rule, and the report says how many. `--seed`, `--scenarios`,
 `--holdout-days N` sets the last N days of the history aside: everything is
 fitted and tuned on the days before, and the N days are replayed as a test
 nothing has seen. Without it, the replay of the recorded history is on the
-same days the models were fitted to, and flatters them.
+same days the models were fitted to, and flatters them. Adding
+`--refit-days R` replays those N days a second time as a company that keeps
+its figures up to date would live them: every R days the models are fitted
+again on everything known by then, the rules are tuned again, and the replay
+goes on from the stock each rule has reached. The report shows both replays
+side by side. Each refit costs a calibration and a tuning.
 
 | Exit code of `backtest` | Meaning |
 |---|---|
@@ -353,6 +359,30 @@ Three things to read in it:
   correction, and serves 95% of demand, not 89%. The price is 3% to 5% more
   where the level did not move. It is still three times what the models
   predict: it follows a rise only once it has seen it.
+
+Adding `--refit-days 30` or `--refit-days 7` asks how much of that comes
+from keeping one fit for 90 days. The same 300 items and days, recorded cost
+per day:
+
+| Policy | One fit | Refit every 30 days | Refit every 7 days |
+|---|---|---|---|
+| Newsvendor rule, tuned | 1,139 | 956 | 875 |
+| Newsvendor rule following recent sales, tuned | 720 | 702 | 665 |
+| Base-stock, tuned | 1,126 | 939 | 865 |
+| Capped base-stock, tuned | 1,277 | 1,087 | 963 |
+| Odoo reordering rule, tuned | 805 | 801 | 797 |
+
+- **Refitting helps the rules with a fixed level, by 16% monthly and 23%
+  weekly, and not enough:** the rule following recent sales with a single
+  fit is still cheaper than any of them refitted every week.
+- **About a third of the gap was the age of the fit.** Recorded cost over
+  predicted cost falls from 5.0 to 3.9 with a monthly refit and 3.3 with a
+  weekly one. A model fitted on all the history gives every
+  day the same weight, so a month of autumn hardly moves its level. A trend,
+  or a fit that weighs recent days more, is what is missing.
+
+The run takes three minutes without refits, six with the monthly ones and
+twenty-four with the weekly ones.
 
 The whole catalogue (2,186 items fitted, twenty-four minutes) says the same.
 The fixed-level rules cost about 1.4 times the prediction on the fitted
