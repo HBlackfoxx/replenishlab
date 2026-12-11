@@ -20,13 +20,16 @@ from typing import Any, ClassVar
 import numpy as np
 import pandas as pd
 import pytest
+from pydantic import ValidationError
 from typer.testing import CliRunner
 
 from replenishlab.calibrate import save_profiles
 from replenishlab.cli import app as cli
+from replenishlab.evaluate.study import SENSING
 from replenishlab.evaluate.suites import instance, lost_sales_testbed
 from replenishlab.policies import BaseStock, CappedBaseStock, Newsvendor, Policy
 from replenishlab.policies.base import FloatArray
+from replenishlab.policies.sensing import WINDOW_DAYS
 from replenishlab.serve import (
     DecisionLog,
     GuardBand,
@@ -196,6 +199,34 @@ def test_the_tuned_policy_is_kept_beside_the_profiles(folder: Path) -> None:
         Recommender.from_folder(folder, settings=ServingSettings(classical="magic"))
     plain = Recommender.from_folder(folder, settings=ServingSettings(classical="newsvendor"))
     assert plain.recommend([state("poisson-p4-L1")])[0].source == "classical"
+
+
+def test_the_classical_rule_can_follow_the_sales_the_caller_sends(tmp_path: Path) -> None:
+    """Requirement FR-POL-12 through the server, with the days that ended empty."""
+    items = lost_sales_testbed()[:2]
+    save_profiles(tmp_path / PROFILES_FILE, items, dataset="test")
+    settings = ServingSettings(classical=SENSING, tune_scenarios=2, tune_days=120)
+    following = Recommender.from_folder(tmp_path, settings=settings)
+    name, usual = items[0].item_id, items[0].mean_daily_demand
+
+    def quantity(sales: float, corrected: bool, **more: Any) -> float:
+        answer = following.recommend([state(name, recent_sales=[sales] * WINDOW_DAYS, **more)])[0]
+        assert answer.policy_version.startswith(SENSING)
+        assert answer.recommended_qty is not None
+        # The sentence says that the forecast was corrected when it was, and only then.
+        assert ("follows recent sales" in answer.explanation) == corrected
+        return answer.recommended_qty
+
+    as_usual = quantity(usual, corrected=False)
+    assert quantity(3 * usual, corrected=True) > as_usual > quantity(0.0, corrected=True)
+    # With the shelf empty on those days, selling nothing does not lower the order.
+    assert quantity(0.0, corrected=False, recent_empty=[True] * WINDOW_DAYS) == as_usual
+    # A week of sales alone: the three weeks nobody sent are evidence of nothing.
+    week = state(name, recent_sales=[usual] * 7)
+    assert following.recommend([week])[0].recommended_qty == as_usual
+
+    with pytest.raises(ValidationError, match="recent_empty"):
+        state(name, recent_empty=[True])
 
 
 def test_the_safety_chain_keeps_out_of_range_items_on_the_classical_policy(

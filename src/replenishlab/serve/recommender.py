@@ -29,16 +29,16 @@ import uuid
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, Literal
+from typing import Any, ClassVar, Literal, Self
 
 import numpy as np
 import numpy.typing as npt
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from replenishlab.calibrate import load_profiles
 from replenishlab.calibrate.store import profile_to_dict
-from replenishlab.evaluate.study import TUNABLE
-from replenishlab.policies import Newsvendor, Policy, TunablePolicy, explain, tune_policy
+from replenishlab.evaluate.study import SENSING, TUNABLE, sensing_newsvendor, tune_named
+from replenishlab.policies import Newsvendor, Policy, Sensing, explain
 from replenishlab.provenance import current_provenance
 from replenishlab.schema.tables import DEFAULT_LOCATION
 from replenishlab.sim import ItemBatch, ItemProfile, Observation, ScenarioSet, apply_constraints
@@ -81,8 +81,10 @@ class ItemState(_Model):
     """What the caller knows about one item on the day it asks.
 
     ``recent_sales`` are daily quantities, oldest first, ending the day before
-    ``as_of``. ``erp_suggested_qty`` is what the ERP itself would order; it is
-    logged, and it is the centre of the guard band when one is set.
+    ``as_of``; ``recent_empty`` says, for the same days, whether the day ended
+    with nothing on hand (its sales are then only a lower bound on demand).
+    ``erp_suggested_qty`` is what the ERP itself would order; it is logged,
+    and it is the centre of the guard band when one is set.
     """
 
     item_id: str
@@ -92,7 +94,14 @@ class ItemState(_Model):
     backlog: float = Field(default=0.0, ge=0)
     open_orders: list[OpenOrder] = []
     recent_sales: list[float] = []
+    recent_empty: list[bool] = []
     erp_suggested_qty: float | None = Field(default=None, ge=0)
+
+    @model_validator(mode="after")
+    def _same_days(self) -> Self:
+        if self.recent_empty and len(self.recent_empty) != len(self.recent_sales):
+            raise ValueError("recent_empty must cover the same days as recent_sales")
+        return self
 
 
 class Recommendation(_Model):
@@ -175,9 +184,10 @@ def tuned_classical(
     name = settings.classical
     if name == "newsvendor":
         return Newsvendor(), "newsvendor"
-    if name not in TUNABLE:
-        raise ValueError(f"unknown classical policy {name!r}; known: {', '.join(TUNABLE)}")
-    policy_class: type[TunablePolicy] = TUNABLE[name]
+    if name not in TUNABLE and name != SENSING:
+        known = ", ".join(["newsvendor", *TUNABLE, SENSING])
+        raise ValueError(f"unknown classical policy {name!r}; known: {known}")
+    build = sensing_newsvendor if name == SENSING else TUNABLE[name].from_theta
     made_for = {
         "policy": name,
         "profiles": file_version(folder / PROFILES_FILE),
@@ -192,7 +202,7 @@ def tuned_classical(
             if content.get("made_for") == made_for:
                 theta = np.asarray(content["theta"], dtype=np.float64)
                 if theta.shape[0] == len(profiles):
-                    return policy_class.from_theta(theta), f"{name}:{content['version']}"
+                    return build(theta), f"{name}:{content['version']}"
         except (ValueError, KeyError, TypeError):
             pass  # an unreadable file is tuned again
     if progress is not None:
@@ -200,7 +210,7 @@ def tuned_classical(
     scenarios = ScenarioSet(
         "tune", settings.seed, settings.tune_scenarios, horizon_days=settings.tune_days
     )
-    tuned = tune_policy(policy_class, profiles, scenarios)
+    tuned = tune_named(name, profiles, scenarios)
     version = hashlib.sha256(np.ascontiguousarray(tuned.theta).tobytes()).hexdigest()[:12]
     content = {"made_for": made_for, "version": version, "theta": tuned.theta.tolist()}
     kept.write_text(json.dumps(content) + "\n", encoding="utf-8", newline="\n")
@@ -387,9 +397,11 @@ class Recommender:
         for row, entries in enumerate(offsets):
             for ahead, quantity in entries:
                 due[row, ahead - 1] += quantity
-        sales = None
+        sales = empty = reported = None
         if history_days:
             sales = np.empty((rows, history_days))
+            empty = np.zeros((rows, history_days), dtype=np.bool_)
+            reported = np.zeros((rows, history_days), dtype=np.bool_)
             for row, (state, profile) in enumerate(zip(states, batch.profiles, strict=True)):
                 known = np.asarray(state.recent_sales[-history_days:], dtype=np.float64)
                 # Days the caller did not send count as an average day.
@@ -397,6 +409,9 @@ class Recommender:
                 sales[row] = filler
                 if known.size:
                     sales[row, -known.size :] = known
+                    reported[row, -known.size :] = True
+                    if state.recent_empty:
+                        empty[row, -known.size :] = state.recent_empty[-known.size :]
         return snapshot_observation(
             batch,
             day,
@@ -404,6 +419,8 @@ class Recommender:
             backlog=[state.backlog for state in states],
             due=due,
             sales=sales,
+            empty=empty,
+            reported=reported,
             days_since_stockout=[0.0 if state.on_hand <= 0 else 365.0 for state in states],
         )
 
@@ -491,10 +508,21 @@ class Recommender:
         clipped = raised | lowered
 
         position = observation.position
-        with_reference = explain(
-            _Given(raw), observation, reference=classical, reference_name="The classical rule"
+        # Where the classical rule answers and it follows recent sales, the sentence
+        # shows the forecast it really used.
+        followed = (
+            np.where(served, 1.0, classical.factor(observation))
+            if isinstance(classical, Sensing)
+            else None
         )
-        without = explain(_Given(raw), observation, reference_name=None)
+        with_reference = explain(
+            _Given(raw),
+            observation,
+            reference=classical,
+            reference_name="The classical rule",
+            forecast_factor=followed,
+        )
+        without = explain(_Given(raw), observation, reference_name=None, forecast_factor=followed)
         stale = (
             self.profiles_date is not None
             and (day - self.profiles_date).days > self.settings.stale_after_days
