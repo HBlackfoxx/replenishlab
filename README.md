@@ -7,10 +7,11 @@
 > the known optimum on small reference problems; a single policy for a whole
 > company's catalogue is not there yet. Calibration and the backtest have
 > been checked on synthetic companies and run on one public sales file,
-> where the rule whose forecast follows recent sales is the cheapest on
-> held-out days and every rule still costs two to five times what the fitted
-> models predict, least when the history holds a second year (see "Public
-> data"); never on a real company's full export.
+> where a forecast that follows recent sales is what pays on held-out days
+> (a classical rule reading one, and by a small margin a learned policy
+> trained on demand that shifts) and every rule still costs about twice to
+> five times what the fitted models predict, least when the history holds a
+> second year (see "Public data"); never on a real company's full export.
 > A policy server and an Odoo add-on exist; the add-on runs on Odoo 20 and
 > has been tried on a demo database only.
 
@@ -55,7 +56,7 @@ From Python, the library also provides:
 | `replenishlab.evaluate` | Policies compared on identical random scenarios, with a confidence interval on every figure and every difference; results over several training runs; a stress suite; a lower bound on cost; a backtest on a company's recorded history; reference suites with known optimal costs; the report |
 | `replenishlab.adapters` | Converters to the tables: from public dataset files you supply, and from an Odoo database |
 | `replenishlab.serve` | Recommendations for item states through a safety chain (range check, order constraints, optional guard band, classical fallback), and the decision log |
-| `replenishlab.learn` | Learned policies: a network that sets the safety factor and order cap of a classical rule from the item's parameters and state, trained by gradient descent through a PyTorch copy of the simulator; saved policies; TD3 and PPO agents for comparison |
+| `replenishlab.learn` | Learned policies: a network that sets the safety factor and order cap of a classical rule from the item's parameters and state, trained by gradient descent through a PyTorch copy of the simulator, on request on demand whose level drifts away from the item profiles; saved policies; TD3 and PPO agents for comparison |
 | `replenishlab.envs` | Gymnasium environments on the simulator |
 
 `examples/compare_policies.py` tunes two rules on one item, compares them on
@@ -193,16 +194,70 @@ What it does not reach yet:
   random family of items beats a tuned classical rule on about half of new
   items and is several times worse on a few. It is not usable. Policies
   trained for a known list of items are.
-- **Demand that shifts.** The policies are trained on demand whose level
-  does not change. When demand rises by half midway through the test, the
-  learned policy costs 77% more, about as badly as a tuned base-stock rule,
-  while Odoo's reordering rule, which forecasts from recent sales, costs 35%
-  more and becomes the cheapest of all. The stress section of every report
-  shows this comparison.
+- **Lead times that double.** Trained as above or on shifting demand
+  (below), the learned policy then costs more than the textbook newsvendor
+  formula, which no one tuned. The stress section of every report shows
+  this comparison.
 - **Trial-and-error methods.** PPO stays 3% to 4% above the optimum on the
   lost-sales test bed with the same budget, and TD3 does no better than the
   textbook rule. They are included as an independent check, not as an
   alternative.
+
+### Demand that shifts
+
+Trained as above, a policy reads a forecast that is always right, and learns
+to trust it. On real held-out days the level of demand had moved away from
+the fit (see "Public data"). Two switches in a training config, both off by
+default, train for that:
+
+```yaml
+shift:
+  spread: 0.4          # how far the level of demand strays from the item profile
+  half_life_days: 90   # how fast: a departure has halved after this many days
+follow: true           # the policy reads a forecast that follows recent sales
+```
+
+With `shift`, every simulated item gets a level of demand that drifts away
+from its profile during training and is pulled back towards it, and the
+policy is not told. With `follow`, the forecast the policy reads is corrected
+by recent sales, by the same rule as the classical one; the policy file
+records it, and the policy applies the correction itself wherever it is used
+(`evaluate`, `backtest`, `serve`), together with an order cap that rises and
+falls with it.
+
+The lost-sales test bed again, cost per day on unseen scenarios. The shocks
+are those of the stress suite, which the training never sees: its demand
+drifts, it does not jump.
+
+| | Trained as before | Trained on shifting demand | Best classical rule |
+|---|---|---|---|
+| Nothing changes | **408** | 437 | 411 (capped base-stock) |
+| Demand rises 50% midway | 724 | **563** | 607 (Odoo rule) |
+| Demand falls 50% midway | 477 | 364 | **359** (newsvendor following recent sales) |
+| Demand was 43% above the fit all along | 915 | **638** | 654 (Odoo rule) |
+| Demand was 23% below the fit all along | 405 | 350 | **344** (Odoo rule) |
+| Variance of demand doubles | **584** | 600 | 595 (capped base-stock) |
+| Lead times double | 795 | 910 | **703** (analytic newsvendor) |
+| Supplier outage of 14 days | **487** | 517 | 490 (capped base-stock) |
+
+Five training runs in each learned column; without a shock the five lie
+between 436 and 439.
+
+- **When demand rises it is the cheapest rule of all,** and within 2% of the
+  cheapest when it falls. Before, it was among the dearest in all four rows.
+- **It costs 7% more when nothing moves.** A policy trained to doubt its
+  forecast keeps more stock. `spread` sets that price: with 0.2 it is 3%
+  (420), and most of the gain stays (574 when demand rises, 656 when it was
+  above the fit all along; one run).
+- **It is worse when lead times double** (910 against 795). Shelves run
+  empty for a reason demand did not cause, and a forecast that reads empty
+  shelves as demand it could not serve leans upwards. The classical rule
+  that follows recent sales has the same weakness.
+- **On these items `follow` adds nothing to `shift`.** The network already
+  sees the mean sales of the last 7 and 28 days, and on steady items without
+  seasons it learns from those as well as from the corrected forecast (438
+  without a shock, 564 when demand rises; one run). On real items it does
+  add something (see "Public data").
 
 To train on a company's own items, point the config at the profiles file the
 backtest wrote (`items: {profiles: path/to/profiles.json}`); to continue from
@@ -446,8 +501,44 @@ only or on both years:
   this autumn is not, and one earlier autumn says little about it. The
   largest days are still beyond the model.
 
-This is one file and one held-out season, learned from a single earlier
-autumn.
+**A learned policy on the same held-out days.** One policy for the 294
+items, trained on the profiles fitted before the cut (`items: {profiles:
+...}`, 1,500 steps, twenty to thirty minutes on a graphics card), then
+replayed with `backtest --policy`. Recorded cost per day, fitted once on
+two years or refitted every 30 days:
+
+| Policy | Fitted once | Refitted every 30 days |
+|---|---|---|
+| Newsvendor rule, tuned | 714 | 646 |
+| Newsvendor rule following recent sales, tuned | 612 | 596 |
+| Learned, trained as before | 702 | 627 |
+| Learned, trained on shifting demand (`shift` alone) | 632 | 592 |
+| Learned, trained on shifting demand, following recent sales (`shift` and `follow`) | **601** (595 to 607 over five training runs) | **594** (586 to 600) |
+
+- **Trained on shifting demand and following recent sales, the learned
+  policy is the cheapest rule on these days when fitted once:** all five
+  training runs cost less than the classical following rule, by 2% on
+  average. Refitted every month the two are level (three runs below, two
+  above).
+- **Trained as before, it was hardly better than the tuned newsvendor
+  rule** (702 against 714): it trusted a level that had moved. The new
+  training takes 14% off.
+- **Here `follow` adds to `shift`** (601 against 632 with one fit): the
+  corrected forecast knows the season and the empty shelves, the network's
+  two sales features do not.
+- **The price is paid where nothing moves.** On scenarios drawn from the
+  fitted models it costs 300 a day against 268 for the tuned newsvendor
+  rule and 272 for the policy trained as before; on the recorded history
+  of the fitted period, 373 against 345 and 355.
+- **How far to let demand stray in training was measured, not guessed, and
+  not on the test.** Fitted up to six months before the end, item levels
+  over the next three months stood away from their profiles with a spread
+  of 0.5 to 0.6 (in logarithm; `shift: {spread: 0.6}` here). Those days all
+  lie before the cut.
+
+The margin is small, and this is one file and one held-out season, learned
+from a single earlier autumn. A replay of a history has no interval around
+it: the spread over training runs is the only one shown.
 
 The whole catalogue (2,186 items fitted, twenty-four minutes) says the same.
 The fixed-level rules cost about 1.4 times the prediction on the fitted
