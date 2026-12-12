@@ -26,3 +26,11 @@ precision: float32
 train_projection: true        # false: train on continuous quantities, round at evaluation
 gradient_check: true          # compare gradients with brute force before training
 validate_every: 100
+
+# Off by default. With both, the policy is trained on demand whose level drifts away
+# from the item profiles, and reads a forecast that follows recent sales: it costs
+# more when nothing moves and less when demand does (README, "Learned policies").
+# shift:
+#   spread: 0.4               # how far the level strays (standard deviation of its logarithm)
+#   half_life_days: 90        # how fast: a departure has halved after this many days
+# follow: true

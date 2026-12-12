@@ -13,6 +13,10 @@ starts at zero, so an untrained network outputs z = the analytic newsvendor
 safety factor and c = its starting value: training begins at the classical
 rule and departs from it only where that pays.
 
+For a policy that follows recent sales, the demand a cap is counted in is
+multiplied by the same factor as the forecast: a cap fixed at the fitted
+level would sit below the daily demand once demand has risen enough.
+
 Items with a fixed order cost or a minimum order quantity get one more
 output, the **gate**: the probability of ordering at all at this review.
 """
@@ -96,10 +100,12 @@ def decide(
     gate_logit = outputs[:, -1] + head.gate_start if head.gate else None
     z: Tensor | None = None
     cap: Tensor | None = None
+    followed = inputs.level
     if head.name == "quantity":
         days = nn.functional.softplus(outputs[:, 0] + _UNIT_SOFTPLUS)
         raw = days * items.mean_daily_demand * items.review_period
-        return Decision(raw, gate_logit)
+        return Decision(raw if followed is None else raw * followed, gate_logit)
+    review_demand = items.review_demand if followed is None else items.review_demand * followed
 
     z = (items.newsvendor_z + outputs[:, 0]).clamp(head.z_low, head.z_high)
     level = (inputs.mu_pi + z * inputs.sigma_pi).clamp(min=0.0)
@@ -109,10 +115,10 @@ def decide(
         log_cap = (math.log(head.cap_start) + outputs[:, 1]).clamp(
             math.log(head.cap_low), math.log(head.cap_high)
         )
-        cap = torch.exp(log_cap) * items.review_demand
+        cap = torch.exp(log_cap) * review_demand
         raw = torch.minimum((level - position).clamp(min=0.0), cap)
     else:  # min_max: `level` is the reorder point, the order-up-to level lies a gap above
-        gap = nn.functional.softplus(outputs[:, 1] + _UNIT_SOFTPLUS) * items.review_demand
+        gap = nn.functional.softplus(outputs[:, 1] + _UNIT_SOFTPLUS) * review_demand
         up_to = (level + gap - position).clamp(min=0.0)
         if training:
             width = head.trigger_temperature * inputs.sigma_pi.clamp(min=1e-9)

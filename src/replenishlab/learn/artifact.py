@@ -49,6 +49,7 @@ def save_policy(path: Path, policy: LearnedPolicy, metadata: dict[str, Any]) -> 
         "features_version": FEATURES_VERSION,
         "features": [*ITEM_FEATURES, *STATE_FEATURES],
         "head": policy.head.as_dict(),
+        "follow": policy.follow,
         "hidden": list(net.hidden),
         "precision": str(policy.dtype).removeprefix("torch."),
         "weights": {name: value.cpu() for name, value in net.state_dict().items()},
@@ -89,7 +90,9 @@ def load_policy(path: Path, *, device: str = "cpu") -> LearnedPolicy:
     net.load_state_dict(content["weights"])
     if content.get("precision") == "float64":
         net = net.double()
-    return LearnedPolicy(net, head, device=device, metadata=metadata)
+    # A file written before policies could follow recent sales holds one that does not.
+    follow = bool(content.get("follow", False))
+    return LearnedPolicy(net, head, device=device, metadata=metadata, follow=follow)
 
 
 def training_family(policy: LearnedPolicy) -> ItemFamily | None:

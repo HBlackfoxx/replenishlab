@@ -38,7 +38,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from replenishlab.calibrate import load_profiles
 from replenishlab.calibrate.store import profile_to_dict
 from replenishlab.evaluate.study import SENSING, TUNABLE, sensing_newsvendor, tune_named
-from replenishlab.policies import Newsvendor, Policy, Sensing, explain
+from replenishlab.policies import Newsvendor, Policy, explain
 from replenishlab.provenance import current_provenance
 from replenishlab.schema.tables import DEFAULT_LOCATION
 from replenishlab.sim import ItemBatch, ItemProfile, Observation, ScenarioSet, apply_constraints
@@ -453,6 +453,7 @@ class Recommender:
         rows = len(states)
         served = np.zeros(rows, dtype=np.bool_)
         learned_raw = np.full(rows, np.nan)
+        learned_factor = np.ones(rows)
         common: list[str] = []
         if self.learned_problem is not None:
             common.append(POLICY_UNAVAILABLE)
@@ -466,6 +467,7 @@ class Recommender:
                 )
                 served = inside & np.isfinite(proposal)
                 learned_raw = np.where(np.isfinite(proposal), np.maximum(proposal, 0.0), np.nan)
+                learned_factor = np.asarray(learned.forecast_factor(observation), dtype=np.float64)
             except Exception:  # the learned policy failed: the classical policy answers
                 served = np.zeros(rows, dtype=np.bool_)
                 common.append(POLICY_FAILED)
@@ -508,13 +510,9 @@ class Recommender:
         clipped = raised | lowered
 
         position = observation.position
-        # Where the classical rule answers and it follows recent sales, the sentence
-        # shows the forecast it really used.
-        followed = (
-            np.where(served, 1.0, classical.factor(observation))
-            if isinstance(classical, Sensing)
-            else None
-        )
+        # Where the rule that answers follows recent sales, the sentence shows the
+        # forecast it really used.
+        followed = np.where(served, learned_factor, classical.forecast_factor(observation))
         with_reference = explain(
             _Given(raw),
             observation,

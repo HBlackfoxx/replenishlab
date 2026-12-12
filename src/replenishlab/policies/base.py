@@ -40,6 +40,15 @@ class Policy(ABC):
     def act(self, observation: Observation) -> FloatArray:
         """Raw order quantity per row."""
 
+    def forecast_factor(self, observation: Observation) -> FloatArray:
+        """What the policy multiplies the demand forecast by before reading it, per row.
+
+        One for a policy that reads the forecast as it is given. A policy that
+        follows recent sales returns its factor, so that an explanation shows
+        the expected demand the policy really used.
+        """
+        return np.ones(len(observation.on_hand))
+
     def subset(self, index: IntArray) -> Policy:
         """The same policy for some of its items, in the given order.
 
@@ -72,6 +81,13 @@ class Fallback(Policy):
         if not self._rows.any():
             return self.primary.act(observation)
         return np.where(self._rows, self.fallback.act(observation), self.primary.act(observation))
+
+    def forecast_factor(self, observation: Observation) -> FloatArray:
+        return np.where(
+            self._rows,
+            self.fallback.forecast_factor(observation),
+            self.primary.forecast_factor(observation),
+        )
 
     def subset(self, index: IntArray) -> Policy:
         return Fallback(

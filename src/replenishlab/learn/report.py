@@ -40,6 +40,19 @@ def render_markdown(result: TrainingResult) -> str:
         f"- Seed: {config.seed}; device: {result.device}; precision: {config.precision}",
         f"- {config.steps} steps in {result.seconds:.0f} s; "
         f"{result.item_days / 1e6:.0f} million item-days simulated",
+    ]
+    if config.shift is not None:
+        lines.append(
+            f"- Demand shifts in training: each row's level of demand drifts away from the "
+            f"item profile (spread {config.shift.spread:g} in logarithm, half-life "
+            f"{config.shift.half_life_days:g} days), and the policy is not told"
+        )
+    if result.policy.follow:
+        lines.append(
+            "- The policy reads a forecast that follows recent sales, and applies that "
+            "correction itself wherever it is used"
+        )
+    lines += [
         "",
         "## Result on the validation scenarios",
         "",
@@ -50,6 +63,16 @@ def render_markdown(result: TrainingResult) -> str:
         f"- Learned policy: **{validation['learned']:.4f}**",
         f"- Analytic newsvendor rule, the starting point: {validation['newsvendor']:.4f}",
         f"- Change: {change:+.1%}",
+    ]
+    if "following_newsvendor" in validation:
+        lines += [
+            "- Analytic newsvendor rule on a forecast that follows recent sales: "
+            f"{validation['following_newsvendor']:.4f}",
+            "",
+            "These scenarios shift as the training ones do: the level of demand drifts and "
+            "the item profiles stay as they were.",
+        ]
+    lines += [
         "",
         "The validation scenarios chose the best checkpoint. They are not the sealed test "
         "set: a result to report comes from an evaluation on scenarios the training never saw.",

@@ -19,6 +19,7 @@ from replenishlab.learn.heads import HeadConfig, PolicyNet
 from replenishlab.learn.policy import LearnedPolicy
 from replenishlab.learn.report import write_training
 from replenishlab.learn.rollout import RolloutResult, RolloutSettings, rollout
+from replenishlab.learn.shift import ShiftConfig, log_level_paths
 from replenishlab.learn.trainer import (
     GradientCheckError,
     ItemsConfig,
@@ -43,12 +44,14 @@ __all__ = [
     "RangeCheck",
     "RolloutResult",
     "RolloutSettings",
+    "ShiftConfig",
     "TrainConfig",
     "TrainingResult",
     "check_policy_range",
     "check_training_range",
     "load_policy",
     "load_train_config",
+    "log_level_paths",
     "rollout",
     "run_gradient_checks",
     "save_policy",

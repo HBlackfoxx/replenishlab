@@ -174,7 +174,8 @@ class TorchState:
 
     ``expected`` is the same buffer in ordered quantities (it differs from
     ``pipeline`` only under random yield). ``past_sales`` keeps the last days'
-    sales for the policy's features, the most recent day in column 0.
+    sales for the policy's features, the most recent day in column 0, and
+    ``past_empty`` whether each of those days ended with nothing on hand.
 
     ``elapsed`` counts the days simulated before day zero of the current
     streams. It is zero unless the state continues an earlier run, and keeps
@@ -189,6 +190,7 @@ class TorchState:
     latest_arrival: Tensor
     since_stockout: Tensor
     past_sales: Tensor
+    past_empty: Tensor
     received: Tensor
     elapsed: int = 0
 
@@ -217,6 +219,7 @@ class TorchState:
             latest_arrival=torch.zeros(rows, dtype=torch.long, device=device),
             since_stockout=torch.full((rows,), 365.0, dtype=dtype, device=device),
             past_sales=torch.zeros((rows, max(history_days, 1)), dtype=dtype, device=device),
+            past_empty=torch.zeros((rows, max(history_days, 1)), dtype=torch.bool, device=device),
             received=torch.zeros(rows, dtype=dtype, device=device),
         )
 
@@ -238,6 +241,15 @@ class TorchState:
             return torch.zeros_like(self.on_hand)
         return self.past_sales[:, :seen].sum(dim=1) / seen
 
+    def recent(self, day: int, window: int) -> tuple[Tensor, Tensor]:
+        """Sales of the last ``window`` days and whether each ended with an empty shelf.
+
+        One column per day, the most recent first; fewer at the very start
+        (``Observation.recent`` of the NumPy engine, without what was expected).
+        """
+        seen = min(window, self.elapsed + day, self.past_sales.shape[1])
+        return self.past_sales[:, :seen], self.past_empty[:, :seen]
+
     def detached(self) -> TorchState:
         """The same state without its history of operations: a new starting point."""
         expected = self.expected.detach()
@@ -251,6 +263,7 @@ class TorchState:
             latest_arrival=self.latest_arrival,
             since_stockout=self.since_stockout.detach(),
             past_sales=self.past_sales.detach(),
+            past_empty=self.past_empty,
             received=self.received.detach(),
             elapsed=self.elapsed,
         )
@@ -486,6 +499,7 @@ def end_day(
     stockout = (on_hand <= 0) & (unmet > 0)
     since_stockout = torch.where(stockout, zero, state.since_stockout + 1.0)
     past_sales = torch.cat([sold.unsqueeze(1), state.past_sales[:, :-1]], dim=1)
+    past_empty = torch.cat([(on_hand <= 0).unsqueeze(1), state.past_empty[:, :-1]], dim=1)
 
     holding = items.holding_cost * on_hand
     shortage = items.shortage_cost * short
@@ -508,6 +522,7 @@ def end_day(
         latest_arrival=latest_arrival,
         since_stockout=since_stockout,
         past_sales=past_sales,
+        past_empty=past_empty,
         received=received,
         elapsed=state.elapsed,
     )

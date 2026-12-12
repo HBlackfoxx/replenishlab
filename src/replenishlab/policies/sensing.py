@@ -74,6 +74,11 @@ class Sensing(Policy):
     ) -> None:
         if window < 1 or strength <= 0:
             raise ValueError("the window needs at least one day and the strength must be positive")
+        if getattr(policy, "follow", False):
+            raise ValueError(
+                "this policy already follows recent sales: wrapping it would correct the "
+                "forecast twice"
+            )
         self.policy, self.window, self.strength = policy, window, strength
         self.history_days = max(policy.history_days, window)
 
@@ -107,6 +112,9 @@ class Sensing(Policy):
         weight = np.clip((surprise - QUIET) / (CLEAR - QUIET), 0.0, 1.0)
         factor = 1.0 + weight * (factor - 1.0)
         return np.asarray(np.clip(factor, LOWEST, HIGHEST), dtype=np.float64)
+
+    def forecast_factor(self, observation: Observation) -> FloatArray:
+        return self.factor(observation)
 
     def act(self, observation: Observation) -> FloatArray:
         factor = self.factor(observation)

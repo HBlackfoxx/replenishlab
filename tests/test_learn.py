@@ -1,6 +1,6 @@
 """Learned policies: features, action heads, the differentiable rollout, training, saving.
 
-Requirements FR-LRN-01 to FR-LRN-03, FR-LRN-06, FR-LRN-09 to FR-LRN-11 and
+Requirements FR-LRN-01 to FR-LRN-03, FR-LRN-06, FR-LRN-09 to FR-LRN-12 and
 FR-CAL-07. Skipped where PyTorch is not installed.
 """
 
@@ -20,18 +20,20 @@ from replenishlab.evaluate.suites import (
     known_optimum_suite,
     lost_sales_testbed,
 )
-from replenishlab.policies import Newsvendor
+from replenishlab.policies import Fallback, Newsvendor, Sensing, explain
 from replenishlab.sim import (
     BulkDemand,
     HurdleDemand,
     ItemBatch,
     ItemProfile,
     NegativeBinomialDemand,
+    Observation,
     ScenarioSet,
     Seasonality,
     Streams,
     simulate,
 )
+from replenishlab.sim.snapshot import snapshot_observation
 
 torch = pytest.importorskip("torch")
 
@@ -47,11 +49,13 @@ from replenishlab.learn import (  # noqa: E402
     LearnedPolicy,
     PolicyNet,
     RolloutSettings,
+    ShiftConfig,
     TrainConfig,
     check_policy_range,
     check_training_range,
     load_policy,
     load_train_config,
+    log_level_paths,
     rollout,
     run_gradient_checks,
     save_policy,
@@ -65,10 +69,11 @@ from replenishlab.learn.features import (  # noqa: E402
     average_demand_interval,
     item_features,
     review_demand,
+    sales_factor,
 )
 from replenishlab.learn.gradcheck import GradientCheck  # noqa: E402
 from replenishlab.learn.heads import apply_gate  # noqa: E402
-from replenishlab.learn.trainer import default_tail_days, sample_streams  # noqa: E402
+from replenishlab.learn.trainer import as_metadata, default_tail_days, sample_streams  # noqa: E402
 from replenishlab.schema import ConfigError  # noqa: E402
 
 CPU = torch.device("cpu")
@@ -766,3 +771,332 @@ def test_calibrate_reports_which_items_a_policy_may_serve(
     junk = tmp_path / "junk.pt"
     junk.write_text("no", encoding="utf-8")
     assert runner.invoke(app, [*arguments[:-1], str(junk)]).exit_code == 2
+
+
+# --------------------------------------------------------------------------------------
+# Demand that shifts, and a forecast that follows recent sales (FR-LRN-12)
+# --------------------------------------------------------------------------------------
+
+
+def shifted_streams(profiles: list[ItemProfile], scenarios: int, days: int, seed: int) -> Streams:
+    """Streams whose level of demand has left the profiles, each row its own way."""
+    rng = np.random.default_rng(seed)
+    paths = log_level_paths(rng, len(profiles) * scenarios, days, ShiftConfig(spread=0.5))
+    return sample_streams(profiles, scenarios, days, 0, rng, dt.date(2025, 2, 1), np.exp(paths))
+
+
+def test_the_level_of_demand_wanders_and_comes_back() -> None:
+    shift = ShiftConfig(spread=0.4, half_life_days=90)
+    paths = log_level_paths(np.random.default_rng(0), 20_000, 271, shift)
+    assert paths.shape == (20_000, 271)
+    # The same spread on the first day as on the last, and as often above one as below.
+    np.testing.assert_allclose(paths.std(axis=0), 0.4, rtol=0.03)
+    assert np.median(np.exp(paths)) == pytest.approx(1.0, abs=0.02)
+    # After one half-life half of a departure is left, after three an eighth.
+    assert np.corrcoef(paths[:, 0], paths[:, 90])[0, 1] == pytest.approx(0.5, abs=0.02)
+    assert np.corrcoef(paths[:, 0], paths[:, 270])[0, 1] == pytest.approx(0.125, abs=0.02)
+    # A run that continues starts from where it stopped.
+    rng = np.random.default_rng(1)
+    onwards = log_level_paths(rng, 2000, 90, shift, np.full(2000, 1.0))
+    assert onwards[:, 0].mean() == pytest.approx(shift.persistence, abs=0.01)
+    assert onwards[:, 89].mean() == pytest.approx(0.5, abs=0.04)
+    with pytest.raises(ValueError, match="one value per row"):
+        log_level_paths(rng, 5, 10, shift, np.zeros(4))
+
+
+class ComparingFactors:
+    """The newsvendor rule on a following forecast; each day it checks that the factor
+    a learned policy computes is the one ``Sensing`` computes."""
+
+    def __init__(self) -> None:
+        self.sensing = Sensing(Newsvendor())
+        self.history_days = self.sensing.history_days
+        self.factors: list[np.ndarray] = []
+        self.empty_days = 0
+
+    def reset(self, batch: ItemBatch) -> None:
+        self.sensing.reset(batch)
+        self.index = ItemTensors.from_batch(batch, CPU, torch.float64).dispersion_index
+
+    def act(self, observation: Observation) -> np.ndarray:
+        sold, expected, empty = observation.recent(self.history_days)
+        ours = sales_factor(
+            torch.as_tensor(sold), torch.as_tensor(expected), torch.as_tensor(empty), self.index
+        )
+        theirs = self.sensing.factor(observation)
+        np.testing.assert_allclose(ours.numpy(), theirs, rtol=1e-12)
+        self.factors.append(theirs)
+        self.empty_days += int(empty.sum())
+        return self.sensing.act(observation)
+
+
+def test_a_learned_policy_reads_the_factor_of_the_following_forecast() -> None:
+    """One rule, written for arrays and for tensors: section 11 of the policies specification."""
+    wholesale = ItemProfile(
+        "wholesale",
+        BulkDemand(NegativeBinomialDemand(6.0, 2.0), 0.03, (80.0, 150.0)),
+        (0.0, 0.0, 1.0),
+        holding_cost=0.1,
+        shortage_cost=2.0,
+    )
+    profiles = [*mixed_items(), wholesale]
+    streams = shifted_streams(profiles, 8, 200, seed=7)
+    controller = ComparingFactors()
+    simulate(ItemBatch.from_profiles(profiles, 8), streams, controller)
+    factors = np.concatenate(controller.factors)
+    # The comparison met every case: moved up, moved down, left alone, empty shelves.
+    assert (factors == 1.0).mean() > 0.1
+    assert (factors > 1.25).mean() > 0.05
+    assert (factors < 0.8).mean() > 0.05
+    assert controller.empty_days > 100
+
+
+@pytest.mark.parametrize("head_name", HEADS)
+def test_a_following_policy_costs_the_same_in_both_simulators(head_name: str) -> None:
+    """What training simulates is what evaluation simulates, the following forecast included."""
+    profiles = [*mixed_items(), *fixed_cost_suite()[:2]]
+    head = HeadConfig(head_name, gate=True)  # type: ignore[arg-type]
+    net = perturbed(head)
+    streams = shifted_streams(profiles, 6, 150, seed=11)
+    batch = ItemBatch.from_profiles(profiles, 6)
+    reference = simulate(batch, streams, LearnedPolicy(net, head, follow=True))
+    with torch.no_grad():
+        ours = rollout(
+            net,
+            head,
+            batch,
+            streams,
+            device=CPU,
+            dtype=torch.float64,
+            settings=RolloutSettings(training=False, follow=True),
+        )
+    np.testing.assert_allclose(ours.cost.numpy(), reference.cost_per_day, rtol=1e-10)
+    # And it is not the policy that reads the forecast as given.
+    plain = simulate(batch, streams, LearnedPolicy(net, head))
+    assert not np.allclose(plain.cost_per_day, reference.cost_per_day, rtol=1e-3)
+
+
+def test_a_following_rollout_can_continue_where_another_stopped() -> None:
+    """At the join the recent sales are still compared with what was expected of the days
+    before it, so two rollouts of 40 days cost what one of 80 costs."""
+    profiles = mixed_items()
+    head = HeadConfig("capped")
+    net = perturbed(head, seed=3)
+    whole = shifted_streams(profiles, 4, 80, seed=5)
+    batch = ItemBatch.from_profiles(profiles, 4)
+
+    def part(first: int, last: int) -> Streams:
+        return Streams(
+            demand=whole.demand[:, first:last],
+            lead_time=whole.lead_time[:, first:last],
+            start_date=whole.start_date + dt.timedelta(days=first),
+            warmup_days=0,
+            n_items=whole.n_items,
+            n_scenarios=whole.n_scenarios,
+            initial=whole.initial,
+        )
+
+    settings = RolloutSettings(training=False, follow=True)
+    arguments = {"device": CPU, "dtype": torch.float64, "settings": settings}
+    with torch.no_grad():
+        full = rollout(net, head, batch, whole, **arguments)
+        first = rollout(net, head, batch, part(0, 40), **arguments)
+        second = rollout(net, head, batch, part(40, 80), start=first.state, **arguments)
+    np.testing.assert_allclose(
+        (first.cost + second.cost).numpy() / 2, full.cost.numpy(), rtol=1e-10
+    )
+
+
+def selling_twice_the_expected() -> tuple[ItemBatch, Observation]:
+    """An item that sold ten a day for four weeks where five were expected, shelf empty."""
+    batch = ItemBatch.from_profiles([instance("poisson", 9, 2)], 1)
+    sales = np.full((1, 28), 10.0)
+    return batch, snapshot_observation(batch, dt.date(2026, 12, 10), on_hand=[0.0], sales=sales)
+
+
+def test_the_order_cap_of_a_following_policy_rises_with_the_forecast() -> None:
+    batch, observation = selling_twice_the_expected()
+    head = HeadConfig("capped")
+    net = PolicyNet(N_FEATURES, head.n_outputs).double()
+    plain, following = LearnedPolicy(net, head), LearnedPolicy(net, head, follow=True)
+    plain.reset(batch)
+    following.reset(batch)
+    factor = (280.0 + 4.0) / (140.0 + 4.0)  # section 11: sold and expected, each plus the prior
+    assert plain.forecast_factor(observation)[0] == 1.0
+    assert following.forecast_factor(observation)[0] == pytest.approx(factor)
+    # With nothing on hand the cap decides the order. Fixed at the fitted level it would
+    # be below what the item now sells in a day.
+    cap = review_demand(batch.profiles[0])
+    assert plain.act(observation)[0] == pytest.approx(cap)
+    assert cap < 10.0 < factor * cap
+    assert following.act(observation)[0] == pytest.approx(factor * cap)
+    # It applies the correction itself: a second one on top is refused.
+    assert isinstance(Sensing(plain), Sensing)
+    with pytest.raises(ValueError, match="already follows recent sales"):
+        Sensing(following)
+
+
+def test_the_explanation_of_a_following_policy_shows_the_forecast_it_used() -> None:
+    batch, observation = selling_twice_the_expected()
+    head = HeadConfig("capped")
+    following = LearnedPolicy(PolicyNet(N_FEATURES, head.n_outputs).double(), head, follow=True)
+    following.reset(batch)
+    told = explain(following, observation)[0]
+    assert told.forecast_factor == pytest.approx(284.0 / 144.0)
+    assert "Expected demand follows recent sales: 1.97 times the fitted forecast" in told.text
+    # Behind a fallback, each item shows the factor of the policy that serves it.
+    for use_fallback, expected in ((False, 284.0 / 144.0), (True, 1.0)):
+        guarded = Fallback(following, Newsvendor(), [use_fallback])
+        guarded.reset(batch)
+        assert explain(guarded, observation)[0].forecast_factor == pytest.approx(expected)
+
+
+@pytest.fixture(scope="module")
+def shifted() -> trainer_module.TrainingResult:
+    return train(quick(steps=120, shift=ShiftConfig(), follow=True))
+
+
+def test_training_on_demand_that_shifts(
+    shifted: trainer_module.TrainingResult, trained: trainer_module.TrainingResult
+) -> None:
+    validation = shifted.validation
+    assert shifted.policy.follow
+    assert not trained.policy.follow
+    assert "following_newsvendor" not in trained.validation
+    # The validation scenarios drift too. On them following recent sales pays, and a
+    # short training on top of it pays again.
+    assert validation["following_newsvendor"] < 0.95 * validation["newsvendor"]
+    assert validation["learned"] < 0.98 * validation["following_newsvendor"]
+    assert validation["relative_to_newsvendor"] == pytest.approx(
+        validation["learned"] / validation["newsvendor"]
+    )
+    assert as_metadata(shifted)["follow"] is True
+    assert as_metadata(shifted)["config"]["shift"] == {"spread": 0.4, "half_life_days": 90.0}
+
+
+def test_training_on_demand_that_shifts_is_reproducible() -> None:
+    settings = quick(steps=6, shift=ShiftConfig(spread=0.3), follow=True)
+    first, second = train(settings), train(settings)
+    for ours, theirs in zip(
+        first.policy.net.parameters(), second.policy.net.parameters(), strict=True
+    ):
+        assert torch.equal(ours, theirs)
+    assert first.validation == second.validation
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"shift": ShiftConfig()},
+        {"follow": True},
+        {"shift": ShiftConfig(), "follow": True, "head": "min_max"},
+        {"shift": ShiftConfig(), "follow": True, "items": ItemsConfig(suite="fixed_cost")},
+    ],
+)
+def test_shift_and_follow_are_two_switches(changes: dict[str, object]) -> None:
+    result = train(quick(steps=4, validate_every=4, **changes))
+    assert np.isfinite(result.validation["learned"])
+    assert result.policy.follow == bool(changes.get("follow", False))
+    assert ("following_newsvendor" in result.validation) == ("shift" in changes)
+
+
+def test_shifts_reach_a_randomized_family_too() -> None:
+    family = ItemFamily(mean_daily_demand=(1.0, 50.0), lead_time_mean=(1.0, 6.0))
+    config = quick(
+        items=ItemsConfig(family=family, per_step=12),
+        steps=5,
+        refresh_every=2,
+        validate_every=5,
+        validation_items=10,
+        scenarios_per_item=4,
+        shift=ShiftConfig(),
+        follow=True,
+    )
+    assert np.isfinite(train(config).validation["learned"])
+
+
+def test_shift_and_follow_are_read_from_the_config(tmp_path: Path) -> None:
+    assert quick().shift is None
+    assert not quick().follow
+    path = tmp_path / "train.yaml"
+    text = "items:\n  suite: known_optimum\nshift:\n  spread: 0.3\n  half_life_days: 60\n"
+    path.write_text(text + "follow: true\n", encoding="utf-8")
+    config = load_train_config(path)
+    assert config.shift == ShiftConfig(spread=0.3, half_life_days=60.0)
+    assert config.follow
+    path.write_text("items:\n  suite: known_optimum\nshift:\n  spread: 0\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="spread"):
+        load_train_config(path)
+    path.write_text("items:\n  suite: known_optimum\nshift:\n  speed: 2\n", encoding="utf-8")
+    with pytest.raises(ConfigError, match="speed"):
+        load_train_config(path)
+
+
+def test_a_policy_file_says_whether_the_policy_follows(
+    shifted: trainer_module.TrainingResult, trained: trainer_module.TrainingResult, tmp_path: Path
+) -> None:
+    paths = write_training(shifted, tmp_path / "run")
+    again = load_policy(paths[0])
+    assert again.follow
+    assert again.metadata["follow"] is True
+    profiles = lost_sales_testbed()[:4]
+    streams = shifted_streams(profiles, 4, 100, seed=3)
+    batch = ItemBatch.from_profiles(profiles, 4)
+    np.testing.assert_array_equal(
+        simulate(batch, streams, again).cost, simulate(batch, streams, shifted.policy).cost
+    )
+    report = paths[1].read_text(encoding="utf-8")
+    assert "Demand shifts in training" in report
+    assert "reads a forecast that follows recent sales" in report
+    assert "Analytic newsvendor rule on a forecast that follows recent sales" in report
+    # A policy trained the plain way says nothing of the kind, and loads as it always did.
+    plain = write_training(trained, tmp_path / "plain")
+    assert not load_policy(plain[0]).follow
+    assert "follows recent sales" not in plain[1].read_text(encoding="utf-8")
+    # So does a file written before policies could follow.
+    content = torch.load(plain[0], weights_only=True)
+    del content["follow"]
+    older = tmp_path / "older.pt"
+    torch.save(content, older)
+    assert not load_policy(older).follow
+
+
+def test_fine_tuning_a_following_policy_keeps_it_following(
+    shifted: trainer_module.TrainingResult, trained: trainer_module.TrainingResult, tmp_path: Path
+) -> None:
+    source = write_training(shifted, tmp_path / "source")[0]
+    assert train(quick(steps=2, validate_every=2, init=source)).policy.follow
+    # And a plain one starts following when the config asks for it.
+    plain = write_training(trained, tmp_path / "plain")[0]
+    assert not train(quick(steps=2, validate_every=2, init=plain)).policy.follow
+    assert train(quick(steps=2, validate_every=2, init=plain, follow=True)).policy.follow
+
+
+def test_the_server_explains_a_following_policy(
+    shifted: trainer_module.TrainingResult, tmp_path: Path
+) -> None:
+    from replenishlab.calibrate import save_profiles
+    from replenishlab.serve import ItemState, Recommender, ServingSettings
+    from replenishlab.serve.recommender import PROFILES_FILE
+
+    items = lost_sales_testbed()[:2]
+    save_profiles(tmp_path / PROFILES_FILE, items, dataset="test")
+    policy = write_training(shifted, tmp_path / "run")[0]
+    settings = ServingSettings(tune_scenarios=2, tune_days=120)
+    recommender = Recommender.from_folder(tmp_path, policy=policy, settings=settings)
+    name, usual = items[0].item_id, items[0].mean_daily_demand
+
+    def answer(sales: float) -> tuple[float, str]:
+        state = ItemState(
+            item_id=name, as_of=dt.date(2026, 12, 10), on_hand=0.0, recent_sales=[sales] * 28
+        )
+        told = recommender.recommend([state])[0]
+        assert told.source == "learned"
+        assert told.recommended_qty is not None
+        return told.recommended_qty, told.explanation
+
+    steady, sentence = answer(usual)
+    assert "follows recent sales" not in sentence
+    more, sentence = answer(3 * usual)
+    assert "follows recent sales" in sentence
+    assert more > steady

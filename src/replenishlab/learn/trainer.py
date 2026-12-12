@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
+import numpy.typing as npt
 import torch
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -30,9 +31,18 @@ from replenishlab.learn.gradcheck import GradientCheck, run_gradient_checks
 from replenishlab.learn.heads import HeadConfig, HeadName, PolicyNet
 from replenishlab.learn.policy import LearnedPolicy
 from replenishlab.learn.rollout import RolloutSettings, rollout
-from replenishlab.policies import Newsvendor
+from replenishlab.learn.shift import ShiftConfig, log_level_paths
+from replenishlab.policies import Newsvendor, Policy, Sensing
 from replenishlab.schema.config import ConfigError, format_validation_error, read_yaml_mapping
-from replenishlab.sim import Calendar, ItemBatch, ItemProfile, ScenarioSet, Streams, simulate
+from replenishlab.sim import (
+    Calendar,
+    ItemBatch,
+    ItemProfile,
+    ScenarioSet,
+    Streams,
+    default_warmup_days,
+    simulate,
+)
 from replenishlab.sim.torch_backend import TorchState, pick_device
 
 
@@ -81,12 +91,20 @@ class TrainConfig(_Model):
     ``init`` names a policy file to start from (fine-tuning, FR-LRN-07): the
     network, its head and its ordering gate are taken from that file, and
     ``head``, ``gate``, ``cap_start`` and ``hidden`` are ignored.
+
+    ``shift`` makes the level of demand drift away from the item profiles
+    during training, without telling the policy (FR-LRN-12); the validation
+    scenarios then drift the same way. ``follow`` gives the policy a forecast
+    that follows recent sales, in training and wherever it is used afterwards.
+    A policy started from a file that follows keeps following.
     """
 
     name: str = "policy"
     seed: int = Field(default=0, ge=0)
     items: ItemsConfig
     init: Path | None = None
+    shift: ShiftConfig | None = None
+    follow: bool = False
     head: HeadName = "capped"
     gate: bool | Literal["auto"] = "auto"
     cap_start: float = Field(default=1.0, gt=0.0)
@@ -126,12 +144,17 @@ def sample_streams(
     warmup_days: int,
     rng: np.random.Generator,
     start_date: dt.date,
+    level: npt.NDArray[np.float64] | None = None,
 ) -> Streams:
     """Fresh training streams: ``n_scenarios`` rows per item, drawn from the item's models.
 
     The same content as ``ScenarioSet.sample``, drawn item by item instead of
     row by row, which is much faster. Training needs fresh randomness at every
     step, not reproducible named scenarios.
+
+    ``level`` (rows x days) multiplies the mean demand of each row and day:
+    demand that has moved away from the profiles. The streams do not record
+    it, and the forecast made from the profiles ignores it.
     """
     calendar = Calendar.from_start(start_date, days)
     rows = len(profiles) * n_scenarios
@@ -141,7 +164,8 @@ def sample_streams(
     yield_factor = np.ones((rows, days)) if random_yield else None
     for index, profile in enumerate(profiles):
         block = slice(index * n_scenarios, (index + 1) * n_scenarios)
-        demand[block] = profile.demand.sample(rng, calendar, n_scenarios)
+        moved = None if level is None else level[block]
+        demand[block] = profile.demand.sample(rng, calendar, n_scenarios, moved)
         arrival = np.cumsum(np.asarray(profile.lead_time_pmf))
         draws = np.searchsorted(arrival, rng.random((n_scenarios, days)), side="right")
         lead_time[block] = np.minimum(draws, arrival.size - 1)
@@ -192,18 +216,30 @@ def _needs_gate(profiles: Sequence[ItemProfile]) -> bool:
     return any(profile.fixed_order_cost > 0 or profile.moq > 0 for profile in profiles)
 
 
-def _validation_cost(
-    policy: LearnedPolicy, profiles: Sequence[ItemProfile], scenarios: ScenarioSet
-) -> tuple[float, float]:
-    """Mean normalized cost of the policy and of the analytic newsvendor rule."""
-    batch = ItemBatch.from_profiles(profiles, scenarios.n_scenarios)
-    streams = scenarios.sample(profiles)
-    scale = np.asarray([max(p.holding_cost * p.protection_interval_std, 1e-12) for p in profiles])[
-        batch.item_index
-    ]
-    learned = simulate(batch, streams, policy).cost_per_day / scale
-    classical = simulate(batch, streams, Newsvendor()).cost_per_day / scale
-    return float(learned.mean()), float(classical.mean())
+def shifted_validation_streams(
+    profiles: Sequence[ItemProfile], n_scenarios: int, days: int, shift: ShiftConfig, seed: int
+) -> Streams:
+    """Validation scenarios whose level drifts as it does in training, drawn once from the seed."""
+    rng = np.random.default_rng(np.random.SeedSequence(seed, spawn_key=(3,)))
+    warmup = default_warmup_days(profiles)
+    total = warmup + days
+    level = np.exp(log_level_paths(rng, len(profiles) * n_scenarios, total, shift))
+    first = dt.date(2025, 1, 1) - dt.timedelta(days=warmup)
+    return sample_streams(profiles, n_scenarios, total, warmup, rng, first, level)
+
+
+class _Validation:
+    """Mean normalized cost of a policy on the validation scenarios."""
+
+    def __init__(self, profiles: Sequence[ItemProfile], streams: Streams) -> None:
+        self.batch = ItemBatch.from_profiles(profiles, streams.n_scenarios)
+        self.streams = streams
+        scale = [max(p.holding_cost * p.protection_interval_std, 1e-12) for p in profiles]
+        self.scale = np.asarray(scale)[self.batch.item_index]
+
+    def cost(self, policy: Policy) -> float:
+        run = simulate(self.batch, self.streams, policy)
+        return float((run.cost_per_day / self.scale).mean())
 
 
 def train(
@@ -240,8 +276,10 @@ def train(
         )
 
     source: LearnedPolicy | None = None
+    follow = config.follow
     if config.init is not None:
         source = load_policy(config.init)
+        follow = follow or source.follow
         if not isinstance(source.net, PolicyNet):
             raise ArtifactError(f"{config.init}: cannot continue training this policy")
         head, hidden = source.head, source.net.hidden
@@ -254,6 +292,7 @@ def train(
         project=config.train_projection,
         order_indicator=config.order_indicator,
         gate_discount=config.gate_discount,
+        follow=follow,
     )
 
     checks: list[GradientCheck] = []
@@ -275,25 +314,42 @@ def train(
     optimizer = torch.optim.Adam(net.parameters(), lr=config.learning_rate)
     decay = config.final_learning_rate_share ** (1.0 / max(config.steps, 1))
     scheduler = torch.optim.lr_scheduler.ExponentialLR(optimizer, gamma=decay)
-    validation_set = ScenarioSet(
-        "validation",
-        seed=config.seed,
-        n_scenarios=config.validation_scenarios,
-        horizon_days=config.validation_days,
-    )
+    if config.shift is None:
+        validation_streams = ScenarioSet(
+            "validation",
+            seed=config.seed,
+            n_scenarios=config.validation_scenarios,
+            horizon_days=config.validation_days,
+        ).sample(validation_items)
+    else:
+        validation_streams = shifted_validation_streams(
+            validation_items,
+            config.validation_scenarios,
+            config.validation_days,
+            config.shift,
+            config.seed,
+        )
+    validation = _Validation(validation_items, validation_streams)
+    classical = validation.cost(Newsvendor())
+    following = validation.cost(Sensing(Newsvendor())) if config.shift is not None else None
+    if following is not None:
+        say(
+            f"on the shifted validation scenarios: newsvendor {classical:.4f}, "
+            f"newsvendor following recent sales {following:.4f}"
+        )
 
-    def validate() -> tuple[float, float]:
+    def validate() -> float:
         snapshot = copy.deepcopy(net).to("cpu")
-        return _validation_cost(LearnedPolicy(snapshot, head), validation_items, validation_set)
+        return validation.cost(LearnedPolicy(snapshot, head, follow=follow))
 
     history: list[dict[str, float]] = []
     best_cost, best_state = math.inf, copy.deepcopy(net.state_dict())
     batch: ItemBatch | None = None
     state: TorchState | None = None
+    log_level: npt.NDArray[np.float64] | None = None
     tail = 0
     today = dt.date(2025, 1, 1)
     item_days = 0
-    classical = math.nan
     for step in range(1, config.steps + 1):
         if batch is None or (fixed is None and (step - 1) % config.refresh_every == 0):
             if fixed is not None:
@@ -302,13 +358,19 @@ def train(
                 assert family is not None
                 items = family.sample(rng, config.items.per_step)
             batch = ItemBatch.from_profiles(items, config.scenarios_per_item)
-            state = None
+            state, log_level = None, None
             tail = config.tail_days if config.tail_days is not None else default_tail_days(items)
             today = dt.date(2025, 1, 1) + dt.timedelta(days=int(rng.integers(0, 365)))
         warmup = config.warmup_days if state is None else 0
         days = warmup + config.learn_days + tail
+        level = None
+        if config.shift is not None:
+            # Each row's level goes on from where the learned days of the last step ended.
+            paths = log_level_paths(rng, batch.size, days, config.shift, log_level)
+            level = np.exp(paths)
+            log_level = paths[:, warmup + config.learn_days - 1]
         streams = sample_streams(
-            batch.profiles, config.scenarios_per_item, days, warmup, rng, today
+            batch.profiles, config.scenarios_per_item, days, warmup, rng, today, level
         )
         net.train()
         result = rollout(
@@ -332,7 +394,7 @@ def train(
         item_days += batch.size * days
 
         if step % config.validate_every == 0 or step == config.steps:
-            learned, classical = validate()
+            learned = validate()
             row = {
                 "step": float(step),
                 "train_loss": float(result.normalized.mean().item()),
@@ -351,17 +413,20 @@ def train(
             )
 
     net.load_state_dict(best_state)
-    policy = LearnedPolicy(copy.deepcopy(net).to("cpu"), head)
+    policy = LearnedPolicy(copy.deepcopy(net).to("cpu"), head, follow=follow)
+    figures = {
+        "learned": best_cost,
+        "newsvendor": classical,
+        "relative_to_newsvendor": best_cost / classical if classical else math.nan,
+    }
+    if following is not None:
+        figures["following_newsvendor"] = following
     return TrainingResult(
         policy=policy,
         config=config,
         history=history,
         gradient_checks=checks,
-        validation={
-            "learned": best_cost,
-            "newsvendor": classical,
-            "relative_to_newsvendor": best_cost / classical if classical else math.nan,
-        },
+        validation=figures,
         seconds=time.perf_counter() - started,
         item_days=item_days,
         device=str(device),
@@ -379,6 +444,7 @@ def as_metadata(result: TrainingResult) -> dict[str, Any]:
         "item_days": result.item_days,
         "device": result.device,
         "gradient_checks": [check.as_dict() for check in result.gradient_checks],
+        "follow": result.policy.follow,
         "family": None if result.family is None else result.family.model_dump(mode="json"),
         "trained_items": result.trained_items,
         "history": result.history,

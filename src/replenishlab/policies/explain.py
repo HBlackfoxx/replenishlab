@@ -17,7 +17,6 @@ import numpy as np
 
 from replenishlab.policies.base import FloatArray, Policy
 from replenishlab.policies.classical import Newsvendor
-from replenishlab.policies.sensing import Sensing
 from replenishlab.sim import Observation, apply_constraints
 
 
@@ -132,9 +131,9 @@ def explain(
     selects rows of the batch (all by default); ``reference`` replaces the
     analytic newsvendor rule as the comparison, and ``reference_name`` is how
     the sentence calls it (None: the sentence makes no comparison). A policy
-    that follows recent sales (``Sensing``) is explained with the forecast it
-    really used; ``forecast_factor`` gives that factor per row when the
-    quantities come from elsewhere.
+    that follows recent sales (``Sensing``, or a learned policy trained to)
+    is explained with the forecast it really used; ``forecast_factor`` gives
+    that factor per row when the quantities come from elsewhere.
     """
     batch = observation.batch
     classical = reference if reference is not None else Newsvendor()
@@ -150,9 +149,7 @@ def explain(
     reference_quantity = final(np.asarray(classical.act(observation), dtype=np.float64))
     position = observation.position
     if forecast_factor is None:
-        forecast_factor = (
-            policy.factor(observation) if isinstance(policy, Sensing) else np.ones(batch.size)
-        )
+        forecast_factor = policy.forecast_factor(observation)
     expected = observation.mu_pi * forecast_factor
     explanations = []
     for row in range(batch.size) if rows is None else rows:

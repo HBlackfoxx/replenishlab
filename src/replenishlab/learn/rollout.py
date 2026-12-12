@@ -11,6 +11,7 @@ turned out.
 
 from __future__ import annotations
 
+import datetime as dt
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -18,9 +19,15 @@ import numpy as np
 import torch
 from torch import Tensor
 
-from replenishlab.learn.features import HISTORY_DAYS, ItemTensors, PolicyInputs, observation_vector
+from replenishlab.learn.features import (
+    HISTORY_DAYS,
+    ItemTensors,
+    PolicyInputs,
+    observation_vector,
+    sales_factor,
+)
 from replenishlab.learn.heads import HeadConfig, apply_gate, decide
-from replenishlab.sim import ItemBatch, SimOptions, SimState, Streams
+from replenishlab.sim import Calendar, ItemBatch, SimOptions, SimState, Streams, ordinary_demand
 from replenishlab.sim.torch_backend import (
     OrderIndicator,
     TorchItems,
@@ -42,13 +49,16 @@ class RolloutSettings:
     ``project=False`` trains on continuous quantities and leaves the
     constraint layer to evaluation. ``order_indicator="smooth"`` replaces the
     fixed-cost jump by a smooth curve (an ablation). ``gate_discount`` weighs
-    later days less when crediting a gate decision.
+    later days less when crediting a gate decision. ``follow`` gives the
+    policy a forecast that follows recent sales (a ``LearnedPolicy`` built
+    with ``follow=True`` reads the same one in evaluation).
     """
 
     project: bool = True
     order_indicator: OrderIndicator = "hard"
     gate_discount: float = 0.99
     training: bool = True
+    follow: bool = False
 
 
 @dataclass(frozen=True)
@@ -83,6 +93,21 @@ def cost_scale(batch: ItemBatch, device: torch.device, dtype: torch.dtype) -> Te
         ]
     )
     return torch.as_tensor(scale[batch.item_index], dtype=dtype, device=device)
+
+
+def ordinary_days(
+    batch: ItemBatch, streams: Streams, device: torch.device, dtype: torch.dtype
+) -> Tensor:
+    """What an ordinary day was expected to sell, per row.
+
+    One column per day, starting ``HISTORY_DAYS`` before the first day of the
+    streams: a run that continues an earlier one compares its recent sales
+    with what the models expected of days before these streams began.
+    """
+    first = streams.start_date - dt.timedelta(days=HISTORY_DAYS)
+    calendar = Calendar.from_start(first, HISTORY_DAYS + streams.n_days)
+    expected = np.stack([ordinary_demand(p.demand).mean(calendar) for p in batch.profiles])
+    return torch.as_tensor(expected[batch.item_index], dtype=dtype, device=device)
 
 
 def _leave_one_out_mean(values: Tensor, n_items: int, n_scenarios: int) -> Tensor:
@@ -150,6 +175,7 @@ def rollout(
     learn_until = days if learn_days is None else min(learn_days, days)
     carried: TorchState | None = None
     review_days = np.unique(batch.review_period)
+    expected_days = ordinary_days(batch, streams, device, dtype) if settings.follow else None
     zero = torch.zeros(rows, dtype=dtype, device=device)
     total, total_normalized, orders = zero, zero, zero
     daily_costs: list[Tensor] = []
@@ -165,6 +191,12 @@ def rollout(
         today = state.elapsed + day
         if any(today % int(period) == 0 for period in review_days):
             inputs = PolicyInputs.from_torch(state, day, inputs_all)
+            if expected_days is not None:
+                sold, empty = state.recent(day, HISTORY_DAYS)
+                last = HISTORY_DAYS + day
+                awaited = expected_days[:, last - sold.shape[1] : last].flip(1)
+                index = item_tensors.dispersion_index
+                inputs = inputs.following(sales_factor(sold, awaited, empty, index), index)
             if day < learn_until:
                 outputs = policy(observation_vector(inputs, item_tensors))
             else:

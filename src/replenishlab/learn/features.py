@@ -18,13 +18,22 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 
 import numpy as np
 import torch
 from torch import Tensor
 
+from replenishlab.policies.sensing import (
+    CLEAR,
+    HIGHEST,
+    LARGE_DAY_FACTOR,
+    LARGE_DAY_SPREADS,
+    LOWEST,
+    PRIOR_STRENGTH,
+    QUIET,
+)
 from replenishlab.sim import (
     ItemBatch,
     ItemProfile,
@@ -138,6 +147,8 @@ class ItemTensors:
     ``newsvendor_z`` is the safety factor of the analytic newsvendor rule.
     ``needs_gate`` marks items with a fixed order cost or a minimum order
     quantity, for which "order or not" is a decision of its own.
+    ``dispersion_index`` is the variance of an ordinary day over its mean, at
+    least one: how many sales it takes before recent sales prove anything.
     """
 
     features: Tensor
@@ -149,6 +160,7 @@ class ItemTensors:
     moq: Tensor
     max_order_qty: Tensor
     needs_gate: Tensor
+    dispersion_index: Tensor
 
     @classmethod
     def from_profiles(
@@ -164,6 +176,11 @@ class ItemTensors:
         features = np.stack([item_features(profile) for profile in profiles])[item_index]
         z = safety_factor(np.asarray([profile.critical_ratio for profile in profiles]))
         gate = np.asarray([p.fixed_order_cost > 0 or p.moq > 0 for p in profiles])
+        ordinary = [ordinary_demand(profile.demand) for profile in profiles]
+        index = [
+            max(max(model.base_variance, 1e-12) / max(model.base_mean, 1e-12), 1.0)
+            for model in ordinary
+        ]
         return cls(
             features=torch.as_tensor(features, dtype=dtype, device=device),
             mean_daily_demand=rows([max(p.mean_daily_demand, 1e-9) for p in profiles]),
@@ -174,6 +191,7 @@ class ItemTensors:
             moq=rows([p.moq for p in profiles]),
             max_order_qty=rows([p.max_order_qty for p in profiles]),
             needs_gate=torch.as_tensor(gate[item_index], device=device),
+            dispersion_index=rows(index),
         )
 
     @classmethod
@@ -183,7 +201,12 @@ class ItemTensors:
 
 @dataclass(frozen=True)
 class PolicyInputs:
-    """The raw quantities of a day, per row, from either simulator."""
+    """The raw quantities of a day, per row, from either simulator.
+
+    ``level`` is set for a policy that follows recent sales: the factor its
+    forecast was multiplied by. The quantities a head counts in the item's
+    demand (the order cap) are multiplied by it too.
+    """
 
     on_hand: Tensor
     backlog: Tensor
@@ -196,10 +219,24 @@ class PolicyInputs:
     sales_28: Tensor
     since_stockout: Tensor
     calendar: Tensor
+    level: Tensor | None = None
 
     @property
     def position(self) -> Tensor:
         return self.on_hand + self.on_order - self.backlog
+
+    def following(self, factor: Tensor, index: Tensor) -> PolicyInputs:
+        """The same day with the forecast multiplied by ``factor`` (``Sensing.act``).
+
+        The spread follows as demand does: the share of the variance a Poisson
+        count would have grows with the factor, the rest with its square.
+        ``index`` is the items' variance-to-mean ratio.
+        """
+        share = 1.0 / index
+        spread = torch.sqrt(share * factor + (1.0 - share) * factor**2)
+        return replace(
+            self, mu_pi=self.mu_pi * factor, sigma_pi=self.sigma_pi * spread, level=factor
+        )
 
     @classmethod
     def from_torch(cls, state: TorchState, day: int, streams: TorchStreams) -> PolicyInputs:
@@ -244,6 +281,41 @@ class PolicyInputs:
                 )
             ),
         )
+
+
+def sales_factor(
+    sold: Tensor,
+    expected: Tensor,
+    empty: Tensor,
+    index: Tensor,
+    strength: float = PRIOR_STRENGTH,
+) -> Tensor:
+    """Recent sales over expected sales, pulled towards one, per row.
+
+    The rule of ``replenishlab.policies.Sensing`` on tensors (policies
+    specification, section 11), for a learned policy that follows recent
+    sales: one function for the training rollout and for evaluation.
+    ``sold``, ``expected`` and ``empty`` hold one column per recent day;
+    ``index`` is the items' variance-to-mean ratio. The result carries no
+    gradient: the factor is a reading, not something a policy steers.
+    """
+    with torch.no_grad():
+        if sold.shape[1] == 0:
+            return torch.ones_like(index)
+        spread = index.unsqueeze(1)
+        ceiling = torch.maximum(
+            expected + LARGE_DAY_SPREADS * torch.sqrt(spread * expected) + 1.0,
+            LARGE_DAY_FACTOR * expected,
+        )
+        telling = ~empty | (sold > expected)
+        nothing = torch.zeros_like(sold)
+        counted = torch.where(telling, torch.minimum(sold, ceiling), nothing).sum(dim=1)
+        awaited = torch.where(telling, expected, nothing).sum(dim=1)
+        prior = strength * index
+        factor = (counted + prior) / (awaited + prior)
+        surprise = (counted - awaited).abs() / torch.sqrt(index * awaited + 1.0)
+        weight = ((surprise - QUIET) / (CLEAR - QUIET)).clamp(0.0, 1.0)
+        return (1.0 + weight * (factor - 1.0)).clamp(LOWEST, HIGHEST)
 
 
 @lru_cache(maxsize=64)
