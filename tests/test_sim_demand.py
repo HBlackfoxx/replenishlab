@@ -15,6 +15,7 @@ from replenishlab.sim import (
     ItemBatch,
     ItemProfile,
     NegativeBinomialDemand,
+    ScaledDemand,
     Seasonality,
     classify_model,
     constant_lead_time,
@@ -121,6 +122,52 @@ def test_large_orders_come_on_top_of_ordinary_demand() -> None:
         BulkDemand(ordinary, 0.0, (60.0,))
     with pytest.raises(ValueError, match="size"):
         BulkDemand(ordinary, 0.02, ())
+
+
+def test_a_level_moves_the_mean_and_leaves_the_rest_of_the_model() -> None:
+    """FR-LRN-12: demand that has left the fitted level is drawn from the model itself."""
+    calendar = Calendar.from_start(dt.date(2025, 1, 1), 364)
+    level = np.repeat([[0.5], [2.0]], 3000, axis=0) * np.ones((1, 364))
+    steady = np.ones((6000, 364))
+    count = NegativeBinomialDemand(40.0, 6.0, SEASONAL)
+    for model in (count, HurdleDemand(0.2, 4.0, 2.0, SEASONAL)):
+        usual = model.sample(np.random.default_rng(1), calendar, 6000)
+        # A level of one is the model as it is, to the last random number.
+        same = model.sample(np.random.default_rng(1), calendar, 6000, steady)
+        np.testing.assert_array_equal(same, usual)
+        moved = model.sample(np.random.default_rng(1), calendar, 6000, level)
+        assert (moved == np.rint(moved)).all()
+        np.testing.assert_allclose(moved[:3000].mean(), 0.5 * usual.mean(), rtol=0.02)
+        np.testing.assert_allclose(moved[3000:].mean(), 2.0 * usual.mean(), rtol=0.02)
+    # The variance follows the mean as the model says: mean + mean squared / k.
+    doubled = 2.0 * count.mean(calendar)
+    moved = count.sample(np.random.default_rng(2), calendar, 6000, level)[3000:]
+    np.testing.assert_allclose(
+        moved.var(axis=0).mean(), (doubled + doubled**2 / 6.0).mean(), rtol=0.03
+    )
+    # One row of levels serves a single scenario too.
+    one = count.sample(np.random.default_rng(3), calendar, level=np.full(364, 2.0))
+    assert one.shape == (364,)
+    assert one.mean() == pytest.approx(80.0, rel=0.1)
+
+
+def test_a_level_reaches_each_kind_of_model_in_its_own_way() -> None:
+    calendar = Calendar.from_start(dt.date(2025, 1, 1), 200)
+    rng = np.random.default_rng(4)
+    # An intermittent item sells more often, and never more often than every day.
+    always = HurdleDemand(0.4, 3.0).sample(rng, calendar, 50, np.full((50, 200), 5.0))
+    assert (always >= 1).all()
+    assert always.mean() == pytest.approx(3.0, rel=0.03)
+    # An item sold by weight stays on its grid.
+    weighed = ScaledDemand(NegativeBinomialDemand(20.0), 0.25)
+    heavier = weighed.sample(rng, calendar, 50, np.full((50, 200), 2.0))
+    assert heavier.mean() == pytest.approx(10.0, rel=0.03)
+    assert (heavier * 4 == np.rint(heavier * 4)).all()
+    # Large orders do not follow the level: with a level of zero they are all that is left.
+    wholesale = BulkDemand(NegativeBinomialDemand(5.0), 0.05, (100.0, 200.0))
+    left = wholesale.sample(rng, calendar, 200, np.zeros((200, 200)))
+    assert set(np.unique(left)) == {0.0, 100.0, 200.0}
+    assert (left > 0).mean() == pytest.approx(0.05, abs=0.005)
 
 
 def test_geometric_is_dispersion_one() -> None:

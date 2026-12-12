@@ -140,9 +140,18 @@ class DemandModel(Protocol):
         ...
 
     def sample(
-        self, rng: np.random.Generator, calendar: Calendar, n_scenarios: int | None = None
+        self,
+        rng: np.random.Generator,
+        calendar: Calendar,
+        n_scenarios: int | None = None,
+        level: FloatArray | None = None,
     ) -> FloatArray:
-        """Demand per day; with ``n_scenarios`` the result has one row per scenario."""
+        """Demand per day; with ``n_scenarios`` the result has one row per scenario.
+
+        ``level`` multiplies the mean of each day (one value per day, or per
+        scenario and day): demand that has moved away from the fitted level.
+        Without it the draws are those of the model itself.
+        """
         ...
 
     def pmf(self, tail: float = 1e-12) -> FloatArray:
@@ -202,11 +211,17 @@ class NegativeBinomialDemand:
         return mean if math.isinf(self.dispersion) else mean + mean**2 / self.dispersion
 
     def sample(
-        self, rng: np.random.Generator, calendar: Calendar, n_scenarios: int | None = None
+        self,
+        rng: np.random.Generator,
+        calendar: Calendar,
+        n_scenarios: int | None = None,
+        level: FloatArray | None = None,
     ) -> FloatArray:
         mean = self.mean(calendar)
         if n_scenarios is not None:
             mean = np.broadcast_to(mean, (n_scenarios, len(calendar)))
+        if level is not None:
+            mean = mean * level
         return draw_counts(rng, mean, self.dispersion)
 
     def pmf(self, tail: float = 1e-12) -> FloatArray:
@@ -262,10 +277,18 @@ class HurdleDemand:
         return probability * second_moment - (probability * self.size_mean) ** 2
 
     def sample(
-        self, rng: np.random.Generator, calendar: Calendar, n_scenarios: int | None = None
+        self,
+        rng: np.random.Generator,
+        calendar: Calendar,
+        n_scenarios: int | None = None,
+        level: FloatArray | None = None,
     ) -> FloatArray:
         shape: tuple[int, ...] = (len(calendar),)
         probability = self.probability(calendar)
+        if level is not None:
+            # The level moves how often a sale occurs, never beyond every day.
+            factors = self.seasonality.factors(calendar)
+            probability = np.minimum(1.0, self.occurrence * factors * level)
         if n_scenarios is not None:
             shape = (n_scenarios, len(calendar))
         occurs = rng.random(shape) < probability
@@ -318,9 +341,13 @@ class ScaledDemand:
         return self.unit**2 * self.counts.variance(calendar)
 
     def sample(
-        self, rng: np.random.Generator, calendar: Calendar, n_scenarios: int | None = None
+        self,
+        rng: np.random.Generator,
+        calendar: Calendar,
+        n_scenarios: int | None = None,
+        level: FloatArray | None = None,
     ) -> FloatArray:
-        return self.unit * self.counts.sample(rng, calendar, n_scenarios)
+        return self.unit * self.counts.sample(rng, calendar, n_scenarios, level)
 
     def pmf(self, tail: float = 1e-12) -> FloatArray:
         raise NotImplementedError("a scaled demand model has no distribution over whole units")
@@ -382,9 +409,14 @@ class BulkDemand:
         return np.asarray(np.maximum(second - self.mean(calendar) ** 2, 0.0))
 
     def sample(
-        self, rng: np.random.Generator, calendar: Calendar, n_scenarios: int | None = None
+        self,
+        rng: np.random.Generator,
+        calendar: Calendar,
+        n_scenarios: int | None = None,
+        level: FloatArray | None = None,
     ) -> FloatArray:
-        ordinary = self.regular.sample(rng, calendar, n_scenarios)
+        # A level moves ordinary demand; the chance of a large order stays.
+        ordinary = self.regular.sample(rng, calendar, n_scenarios, level)
         large = rng.random(ordinary.shape) < self.probability
         sizes = rng.choice(np.asarray(self.sizes, dtype=np.float64), size=ordinary.shape)
         return np.where(large, sizes, ordinary)
