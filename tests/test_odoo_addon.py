@@ -223,6 +223,11 @@ def test_the_add_on_files_hang_together() -> None:
     manifest = ast.literal_eval((ADDON / "__manifest__.py").read_text(encoding="utf-8"))
     assert {"stock", "purchase"} <= set(manifest["depends"])
     assert manifest["version"].startswith("20.0.")
+    # Odoo knows Apache-2.0 only as "another OSI licence"; the add-on ships the text itself.
+    assert manifest["license"] == "Other OSI approved licence"
+    project = ADDON.parents[2] / "LICENSE"
+    assert (ADDON / "LICENSE").read_bytes() == project.read_bytes()
+    assert b"Apache License" in project.read_bytes()[:200]
     for name in manifest["data"]:
         assert (ADDON / name).is_file(), name
     declared = set()

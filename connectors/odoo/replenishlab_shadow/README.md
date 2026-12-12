@@ -58,5 +58,3 @@ them: a product without one is `odoo-<id>`.
   are worked out from the stock on hand today and the stock moves of the
   last 28 days; a stock count entered late is dated when it was entered, so
   the days before it may be marked wrongly.
-- The manifest names no licence, which is not chosen yet. Odoo then assumes
-  LGPL-3 and logs a warning.

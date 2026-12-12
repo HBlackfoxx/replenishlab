@@ -615,4 +615,7 @@ git:
 
 ## Licence
 
-Not chosen yet.
+Apache License 2.0; the text is in [LICENSE](LICENSE). The Odoo add-on is
+under the same licence and carries its own copy, since an add-on is often
+installed as its folder alone. Odoo's list of licences has no entry for
+Apache-2.0, so the add-on's manifest declares "Other OSI approved licence".

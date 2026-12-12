@@ -13,6 +13,8 @@ else. When a purchase order is approved, the ordered quantities are sent to
 the server's decision log, without any user name.
 """,
     "author": "ReplenishLab",
+    # Apache-2.0, the licence of the whole project; the text is in LICENSE beside this file.
+    "license": "Other OSI approved licence",
     "category": "Supply Chain/Inventory",
     "depends": ["stock", "purchase"],
     "data": [
