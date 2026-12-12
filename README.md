@@ -8,9 +8,9 @@
 > company's catalogue is not there yet. Calibration and the backtest have
 > been checked on synthetic companies and run on one public sales file,
 > where the rule whose forecast follows recent sales is the cheapest on
-> held-out days and every rule still costs several times what the fitted
-> models predict, refitted every week or not (see "Public data"); never on a
-> real company's full export.
+> held-out days and every rule still costs two to five times what the fitted
+> models predict, least when the history holds a second year (see "Public
+> data"); never on a real company's full export.
 > A policy server and an Odoo add-on exist; the add-on runs on Odoo 20 and
 > has been tried on a demo database only.
 
@@ -413,12 +413,41 @@ own sales clearly say otherwise. The same test again, recorded cost per day:
 - **Every remedy here follows demand; none sees it coming.** Refitted every
   week at the recent level, the rules still cost about 2.8 times what the
   models predict. The autumn of a gift retailer, seen for the first time,
-  cannot be learned from the nine months before it. A second year of
-  history could teach it; this file holds one.
+  cannot be learned from the nine months before it.
 
 The setting is off by default: it has been measured on this one file, and a
 profile that describes the end of a history compares badly with the
 history's earlier days, so the in-sample rows of the report say less.
+
+**A second year of history teaches the season.** The second edition of the
+file ([Online Retail II](https://archive.ics.uci.edu/dataset/502/online+retail+ii),
+converted with the same command) adds the year before. Its 300 best sellers,
+the same items and the same 90 held-out days, fitted once on the last year
+only or on both years:
+
+| Policy | Fitted on the last year: recorded / predicted | Fitted on two years: recorded / predicted |
+|---|---|---|
+| Newsvendor rule, tuned | 929 / 245 | 714 / 301 |
+| Newsvendor rule following recent sales, tuned | 685 / 257 | 612 / 314 |
+| Base-stock, tuned | 916 / 246 | 777 / 339 |
+| Capped base-stock, tuned | 1,052 / 256 | 822 / 355 |
+| Odoo reordering rule, tuned | 735 / 381 | 658 / 426 |
+
+- **With two years the models forecast the held-out days at 101% of what
+  was sold; with one, at 68%.** An item needs a year of history before a
+  month can be compared with the same month; then November gets a factor
+  of 1.67 (median over the items) and the model expects the autumn.
+- **Costs fall by 10% to 23%**, and the gap to the prediction from 3.5 to
+  2.2 times. Following recent sales still pays on top and is the cheapest.
+- **A rule with a fixed level cannot use a season it knows:** base-stock
+  gains least and now costs more than the newsvendor rule, which reads the
+  forecast month by month.
+- **What is left is per item.** The total is right; which items will sell
+  this autumn is not, and one earlier autumn says little about it. The
+  largest days are still beyond the model.
+
+This is one file and one held-out season, learned from a single earlier
+autumn.
 
 The whole catalogue (2,186 items fitted, twenty-four minutes) says the same.
 The fixed-level rules cost about 1.4 times the prediction on the fitted
@@ -429,7 +458,7 @@ and 1,908 for Odoo's rule.
 The report states the factor itself, at the top of its limits. The simulator
 cannot be validated on this file (no stock levels, no stated rule), and the
 report says "unvalidated" throughout. What this example shows is the tool on
-real demand, and what it still lacks: a season it has seen before.
+real demand, and how much it depends on the length of the history.
 
 ## An external benchmark
 
