@@ -140,6 +140,25 @@ again on everything known by then, the rules are tuned again, and the replay
 goes on from the stock each rule has reached. The report shows both replays
 side by side. Each refit costs a calibration and a tuning.
 
+`--periods P` repeats that held-out test on P periods of N days: the tables
+are cut N days earlier each time, the last N days of each cut are set aside,
+and everything is fitted and tuned on the days before. One held-out period
+is one season, and on both public files the cheapest rule of one season was
+not the cheapest of the next ("Public data"). The report stays about the
+last period and adds one table: each rule's cost in every period, its total,
+and its worst distance above the cheapest rule of a period, which says
+which rule can be relied on. A trained policy file is replayed on the last
+period only, because it was trained on profiles that have seen the days the
+earlier periods hold out. Each period costs about a backtest.
+
+The report also states **how far demand strays from a fit**: the models are
+fitted up to a few months before any held-out day, and each item's sales
+over the following months are compared with what its profile expected. On
+the two public files a rule that follows recent sales was the cheapest where
+that figure was 0.5 to 0.6, and the plain tuned newsvendor rule where it
+was 0.2 to 0.3. It is also the `spread` to train a policy on shifting demand
+with.
+
 | Exit code of `backtest` | Meaning |
 |---|---|
 | 0 | Reports written; no twin check failed |
@@ -382,7 +401,9 @@ exports.
    every problem by file, row and column, and says which items can be used.
 3. **Run the test:** `replenishlab backtest FOLDER --holdout-days 90`. It
    fits the models on all but the last 90 days, tunes the rules, and replays
-   those 90 days as they happened. A few hundred items take a few minutes; no
+   those 90 days as they happened. With two years of history, add
+   `--periods 4`: the same test on four periods in a row says far more than
+   one season does. A few hundred items take a few minutes; no
    graphics card is needed. Read `evaluation_report.md`: what each rule
    would have cost on those days, your own rule among them when you exported
    it, and the limits of the result.
@@ -621,6 +642,10 @@ runs) and the 90 days are replayed. Recorded cost per day, fitted once:
 - **Refitted every 30 days it is again the cheapest in total** (1,575
   against 1,635 for the classical following rule).
 
+`backtest --holdout-days 90 --periods 4 --refit-days 30` on the two-year
+file gives the classical rows of this table in one run of about fifty
+minutes; the learned policies were trained period by period by a script.
+
 What this still is: one retailer's file. The four periods share its items
 and its history, the list of items was drawn from the whole two years, and
 the spread of 0.6 was measured on what became the summer's held-out days. A
@@ -719,8 +744,8 @@ each, above the cheapest rule of that file:
   and 7% to 14% behind on the other.** Which training suits a company has
   to be decided from its own history.
 - **How far demand strays may be that decision.** Measured before any test,
-  it was 0.6 where following pays and 0.3 where it does not. Two files do
-  not make a rule.
+  it was 0.5 to 0.6 where following pays and 0.2 to 0.3 where it does not,
+  depending on the months it is measured on. Two files do not make a rule.
 
 Both files are sales lists of wholesalers with assumed lead times, and
 neither has stock levels, purchase orders or a company's own rule.
