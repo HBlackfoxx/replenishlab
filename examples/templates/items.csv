@@ -1,0 +1,3 @@
+item_id,unit_cost,unit_price,pack_size,moq,supplier_id,category,description
+A-1001,4.20,7.90,12,24,SUP-01,Cleaning,Dish soap 500 ml
+A-1002,18.50,32.00,1,0,SUP-02,Tools,Cordless drill bit set

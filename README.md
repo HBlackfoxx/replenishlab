@@ -357,6 +357,52 @@ By default an item's demand level is the average of its history. With
 which suits a tool that is fitted again every week or month; "Public data"
 below shows what that changes.
 
+## Trying it on a company's data
+
+Company data is hard to get out of a company, and it does not have to
+leave. Someone inside can run the tool on their own machine: it reads files,
+writes reports beside them, and sends nothing anywhere. No ERP connection is
+needed, whatever the system (SAP, Dynamics, NetSuite, a spreadsheet): only
+exports.
+
+1. **Export the tables** described in "Bringing your own data" as CSV files
+   into one folder. `examples/templates/` holds a template of each, with the
+   column names and two example rows. A year of history is a minimum; two
+   let the tool learn the seasons.
+
+   | Export | Without it |
+   |---|---|
+   | Items with their purchase cost | Nothing can run |
+   | Sales per item and day | Nothing can run |
+   | Purchase orders with order and receipt dates | Lead times are a figure you state, not measured |
+   | Stock on hand per item and day (or at least today's) | The simulator cannot be checked against what happened, and no order list can be made |
+   | The reorder settings in use today | The report cannot say how the tool's rules compare with yours |
+
+2. **Check the files:** `replenishlab validate FOLDER`. The report names
+   every problem by file, row and column, and says which items can be used.
+3. **Run the test:** `replenishlab backtest FOLDER --holdout-days 90`. It
+   fits the models on all but the last 90 days, tunes the rules, and replays
+   those 90 days as they happened. A few hundred items take a few minutes; no
+   graphics card is needed. Read `evaluation_report.md`: what each rule
+   would have cost on those days, your own rule among them when you exported
+   it, and the limits of the result.
+4. **Get an order list:** `replenishlab calibrate FOLDER`, which fits the
+   models on all the history, then `replenishlab recommend FOLDER`. It
+   writes `order_list.csv`: for each item what is on hand and on order
+   according to your files, the quantity to order now, the stock level it
+   aims at, and a sentence saying why. Nothing is ordered: it is a list to
+   compare with what the planner would do.
+
+What would help the project, if the company agrees to share it: the
+evaluation report, or only its table of costs on the held-out days. No row
+of the data is needed.
+
+What to expect, from two public sales files: no rule is the best everywhere,
+the rule that follows recent sales is the safe one, and the costs depend on
+assumptions the report lists (what a lost sale costs, what holding stock
+costs). The tool has not been run on a real company's full export yet; a
+first run will find problems, and hearing about them is the point.
+
 ## Public data
 
 Real sales histories help to see how the policies behave on real demand

@@ -1,0 +1,3 @@
+item_id,policy_type,min_qty,max_qty,order_qty,review_period_days
+A-1001,min_max,200,480,,7
+A-1002,reorder_point_fixed_qty,10,,20,1

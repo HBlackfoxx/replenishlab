@@ -161,3 +161,21 @@ def test_recommend_command_says_what_is_missing(company: Path, tmp_path: Path) -
     assert "replenishlab calibrate" in no_profiles.output
     no_data = runner.invoke(app, ["recommend", str(tmp_path / "nowhere")])
     assert no_data.exit_code == 2
+
+
+def test_the_templates_hold_columns_the_loader_knows() -> None:
+    """A tester fills in ``examples/templates``: its headers must be the schema's."""
+    from replenishlab.schema.tables import TABLES_BY_NAME
+
+    folder = Path("examples") / "templates"
+    found = sorted(path.stem for path in folder.glob("*.csv"))
+    assert found == ["current_policy", "demand", "items", "purchase_orders", "stock_snapshots"]
+    for name in found:
+        table = TABLES_BY_NAME[name]
+        header = list(pd.read_csv(folder / f"{name}.csv", nrows=0).columns)
+        known = [column.name for column in table.columns]
+        assert set(header) <= set(known), name
+        assert {column.name for column in table.columns if column.required} <= set(header), name
+    dataset = load_dataset(folder)
+    assert dataset.name == "my-company"
+    assert dataset.quality.exit_code != 2

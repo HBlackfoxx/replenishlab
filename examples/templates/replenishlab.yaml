@@ -1,0 +1,14 @@
+# Optional. Without this file the defaults below are used.
+dataset:
+  name: my-company            # appears in every report
+  currency: EUR
+costs:
+  holding_rate_per_year: 0.25 # keeping one unit in stock for a year costs this share of its cost
+  fixed_order_cost: 0.0       # cost of placing one order, whatever its size
+  shortage:
+    mode: lost_sales          # lost_sales: a customer who finds the shelf empty goes away
+                              # backlog: the customer waits
+    method: margin            # a lost sale costs its margin (unit_price - unit_cost)
+review_period_days: 1         # how often orders can be placed: 1 = every day, 7 = once a week
+# calibration:
+#   assumed_lead_time_days: 7 # only if you have no purchase orders to export

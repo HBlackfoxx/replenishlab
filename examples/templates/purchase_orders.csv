@@ -1,0 +1,3 @@
+po_line_id,item_id,order_date,quantity_ordered,receipt_date,quantity_received,promised_date
+PO-5001-1,A-1001,2025-12-20,240,2026-01-04,240,2026-01-03
+PO-5002-1,A-1002,2026-01-02,20,,,2026-01-16
