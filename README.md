@@ -42,7 +42,7 @@ ERP exports ──► canonical tables ──► calibrated simulator ──► 
 | `replenishlab train` | Trains a replenishment policy through the differentiable simulator and writes it with its training record (needs the `train` extra) |
 | `replenishlab evaluate` | Tunes classical policies, runs every policy, classical or trained, on the same unseen scenarios, and writes the evaluation report |
 | `replenishlab backtest` | Does all of it on a data folder in one command: validate, calibrate, check the twin, evaluate, replay the recorded history |
-| `replenishlab convert` | Converts a public dataset you have obtained (UCI Online Retail) into the tables |
+| `replenishlab convert` | Converts a public dataset you have obtained (UCI Online Retail, the State of Iowa's liquor sales) into the tables |
 | `replenishlab extract-odoo` | Reads an Odoo 19 or 20 database into the tables through its JSON-2 API, read-only |
 | `replenishlab serve` | Starts the policy server: order recommendations over HTTP for the items of a calibrated folder, with a decision log (needs the `serve` extra) |
 | `replenishlab export-decisions` | Writes the decision log as a table: each recommendation, the state it was made in, and what the planner ordered |

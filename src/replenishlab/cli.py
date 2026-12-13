@@ -5,6 +5,7 @@ Requirements FR-CLI-01 to FR-CLI-10.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import os
 from collections.abc import Sequence
@@ -19,7 +20,9 @@ from replenishlab import __version__
 from replenishlab.adapters import (
     AdapterError,
     OdooClient,
+    convert_iowa_liquor,
     extract_odoo,
+    read_iowa_sales,
     read_source,
     write_conversion,
 )
@@ -621,12 +624,19 @@ def extract_odoo_tables(
 
 class PublicDataset(StrEnum):
     uci_online_retail = "uci-online-retail"
+    iowa_liquor_sales = "iowa-liquor-sales"
 
 
 @app.command()
 def convert(
     source: Annotated[PublicDataset, typer.Argument(help="Which public dataset the file is.")],
-    file: Annotated[Path, typer.Argument(help="The file you obtained (.xlsx or .csv).")],
+    file: Annotated[
+        Path,
+        typer.Argument(
+            help="The file you obtained: .xlsx or .csv; for iowa-liquor-sales a yearly "
+            ".zip, a .csv, or a folder of them."
+        ),
+    ],
     out: Annotated[Path, typer.Option("--out", help="Folder to write the canonical tables to.")],
     name: Annotated[
         str | None, typer.Option("--name", help="Dataset name. Default: the source's name.")
@@ -655,22 +665,49 @@ def convert(
     day_first: Annotated[
         bool, typer.Option("--day-first", help="Read 01/12/2010 as the first of December.")
     ] = False,
+    select_until: Annotated[
+        str | None,
+        typer.Option(
+            "--select-until",
+            help="iowa-liquor-sales: count --min-days-sold and --top on the days up to this "
+            "one (YYYY-MM-DD), so that a test on later days does not choose its own items.",
+        ),
+    ] = None,
 ) -> None:
     """Convert a public dataset you have obtained into the canonical tables.
 
     Nothing is downloaded. What the source lacks is assumed, and every
-    assumption is written to CONVERSION.md next to the tables.
+    assumption is written to CONVERSION.md next to the tables. For
+    iowa-liquor-sales the cost is the price less the State's markup, and
+    --gross-margin and --day-first do not apply.
     """
+    dataset_name = name if name is not None else source.value
     try:
-        conversion = convert_online_retail(
-            read_source(file),
-            name=name if name is not None else source.value,
-            gross_margin=gross_margin,
-            lead_time_days=lead_time_days,
-            min_days_sold=min_days_sold,
-            top=top,
-            day_first=day_first,
-        )
+        if source is PublicDataset.iowa_liquor_sales:
+            try:
+                until = None if select_until is None else dt.date.fromisoformat(select_until)
+            except ValueError as error:
+                raise AdapterError(f"--select-until {select_until!r} is not a date") from error
+            conversion = convert_iowa_liquor(
+                read_iowa_sales(file),
+                name=dataset_name,
+                lead_time_days=lead_time_days,
+                min_days_sold=min_days_sold,
+                top=top,
+                select_until=until,
+            )
+        else:
+            if select_until is not None:
+                raise AdapterError("--select-until applies to iowa-liquor-sales only")
+            conversion = convert_online_retail(
+                read_source(file),
+                name=dataset_name,
+                gross_margin=gross_margin,
+                lead_time_days=lead_time_days,
+                min_days_sold=min_days_sold,
+                top=top,
+                day_first=day_first,
+            )
     except AdapterError as error:
         typer.echo(f"Error: {error}", err=True)
         raise typer.Exit(2) from error
