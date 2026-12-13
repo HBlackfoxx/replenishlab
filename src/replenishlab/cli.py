@@ -501,7 +501,7 @@ def serve(
     ] = None,
     classical: Annotated[
         str, typer.Option("--classical", help="The tuned classical policy used as fallback.")
-    ] = "capped_base_stock",
+    ] = ServingSettings.classical,
 ) -> None:
     """Start the policy server: recommendations over HTTP, with a decision log.
 

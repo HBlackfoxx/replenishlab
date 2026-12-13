@@ -139,7 +139,10 @@ def test_the_classical_policy_answers_when_there_is_no_learned_one(
     assert unknown.source == "no_recommendation"
     assert unknown.flags == ["unknown_item"]
     assert len({first.recommendation_id, packed.recommendation_id, unknown.recommendation_id}) == 3
-    assert "capped_base_stock:" in first.policy_version
+    # The default classical rule follows recent sales (decision D100); a caller that
+    # sends none, as here, gets the tuned newsvendor rule it is built on.
+    assert ServingSettings().classical == SENSING
+    assert f"{SENSING}:" in first.policy_version
     assert recommender.recommend([]) == []
 
 
@@ -191,9 +194,12 @@ def test_the_tuned_policy_is_kept_beside_the_profiles(folder: Path) -> None:
     assert said == []  # the module fixture tuned it already
     other = ServingSettings(tune_scenarios=3, tune_days=120)
     again = Recommender.from_folder(folder, settings=other, progress=said.append)
-    assert said == ["tuning capped_base_stock on 5 items ..."]
-    assert again.classical_version.startswith("capped_base_stock:")
-    assert first.classical_version.startswith("capped_base_stock:")
+    assert said == [f"tuning {SENSING} on 5 items ..."]
+    assert again.classical_version.startswith(f"{SENSING}:")
+    assert first.classical_version.startswith(f"{SENSING}:")
+    former = ServingSettings(classical="capped_base_stock", tune_scenarios=2, tune_days=120)
+    kept = Recommender.from_folder(folder, settings=former)
+    assert kept.classical_version.startswith("capped_base_stock:")
     Recommender.from_folder(folder, settings=QUICK)  # leave the folder as the fixture made it
     with pytest.raises(ValueError, match="unknown classical policy"):
         Recommender.from_folder(folder, settings=ServingSettings(classical="magic"))
