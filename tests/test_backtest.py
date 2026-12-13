@@ -17,7 +17,13 @@ import pytest
 from typer.testing import CliRunner
 
 from replenishlab.adapters import AdapterError, convert, read_source
-from replenishlab.calibrate import calibrate, dataset_until, history_replays
+from replenishlab.calibrate import (
+    build_series,
+    calibrate,
+    dataset_until,
+    history_replays,
+    level_spread,
+)
 from replenishlab.cli import app
 from replenishlab.evaluate import (
     StudyConfig,
@@ -247,6 +253,23 @@ def test_the_days_held_out_can_be_replayed_with_refits(company: Path, tmp_path: 
     assert "needs more than 20 days set aside" in alone.output
     too_long = runner.invoke(app, [*arguments, "--holdout-days", "60", "--refit-days", "60"])
     assert too_long.exit_code == 2
+
+
+def test_how_far_demand_strays_needs_history_and_days_no_test_holds(company: Path) -> None:
+    """Requirement FR-CAL-11."""
+    dataset = load_dataset(company)
+    series = build_series(dataset)
+    last = series.last_day
+    spread = level_spread(dataset, series, last, 90)
+    assert spread is not None
+    assert spread.fitted_until == last - dt.timedelta(days=90)
+    assert (spread.days, spread.items) == (90, 12)
+    assert spread.plain > 0 and spread.robust > 0
+    assert 0.5 < spread.median_ratio < 2.0
+    assert spread.as_dict()["value"] == spread.value
+    # Too little history before the window, or a window past the data: no figure.
+    assert level_spread(dataset, series, series.first_day + dt.timedelta(days=200), 90) is None
+    assert level_spread(dataset, series, last + dt.timedelta(days=1), 90) is None
 
 
 def test_backtest_repeats_with_the_same_seed(company: Path, run: Path, tmp_path: Path) -> None:

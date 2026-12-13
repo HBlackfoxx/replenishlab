@@ -18,6 +18,7 @@ from replenishlab.calibrate.replay import (
 )
 from replenishlab.calibrate.report import render_json, render_markdown, write_calibration
 from replenishlab.calibrate.series import DailySeries, build_series
+from replenishlab.calibrate.spread import LevelSpread, level_spread
 from replenishlab.calibrate.store import load_profiles, save_profiles
 from replenishlab.calibrate.twin import (
     DynamicsCheck,
@@ -38,6 +39,7 @@ __all__ = [
     "HistoryReplay",
     "HistoryWindow",
     "LeadTimeFit",
+    "LevelSpread",
     "PolicyCheck",
     "TwinReport",
     "bootstrap_streams",
@@ -52,6 +54,7 @@ __all__ = [
     "history_replays",
     "history_windows",
     "kaplan_meier",
+    "level_spread",
     "load_profiles",
     "render_json",
     "render_markdown",
