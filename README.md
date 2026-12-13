@@ -6,13 +6,15 @@
 > a one-command backtest that writes the full report. Learned policies reach
 > the known optimum on small reference problems; a single policy for a whole
 > company's catalogue is not there yet. Calibration and the backtest have
-> been checked on synthetic companies and run on one public sales file,
-> where a forecast that follows recent sales is what pays on held-out days
-> (a classical rule reading one and, cheapest in total over four held-out
-> periods, a learned policy trained on demand that shifts) and every rule
-> still costs about twice to five times what the fitted models predict,
-> least when the history holds a second year (see "Public data"); never on
-> a real company's full export.
+> been checked on synthetic companies and run on two public sales files,
+> never on a real company's full export. On held-out days of the first, a
+> seasonal gift wholesaler, a forecast that follows recent sales is what
+> pays, a learned policy trained on demand that shifts is the cheapest in
+> total, and every rule costs two to five times what the fitted models
+> predict. On the second, a steady drinks wholesaler, the plain tuned
+> newsvendor rule is the cheapest, that learned policy costs 7% more, and
+> the models' prediction is right within 10% in three periods of four. No
+> rule wins on both (see "Public data").
 > A policy server and an Odoo add-on exist; the add-on runs on Odoo 20 and
 > has been tried on a demo database only.
 
@@ -576,7 +578,8 @@ What this still is: one retailer's file. The four periods share its items
 and its history, the list of items was drawn from the whole two years, and
 the spread of 0.6 was measured on what became the summer's held-out days. A
 replay of a history has no interval around it: the spread over training
-runs is the only one shown.
+runs is the only one shown. A second file, from another business, is at the
+end of this section, and it does not say the same.
 
 The whole catalogue (2,186 items fitted, twenty-four minutes) says the same.
 The fixed-level rules cost about 1.4 times the prediction on the fitted
@@ -588,6 +591,92 @@ The report states the factor itself, at the top of its limits. The simulator
 cannot be validated on this file (no stock levels, no stated rule), and the
 report says "unvalidated" throughout. What this example shows is the tool on
 real demand, and how much it depends on the length of the history.
+
+### A second file: a steadier business
+
+Everything above was built while looking at one retailer. The second file
+was chosen to test that: the
+[State of Iowa's liquor sales](https://data.iowa.gov/catalog/dataset/1051)
+(CC BY 4.0). The State is the only wholesaler of spirits in Iowa, and the
+file lists every line it sold to a shop, so its sales are the demand a
+distributor sees.
+
+```
+replenishlab convert iowa-liquor-sales FOLDER_OF_YEARLY_FILES --out .local/data/iowa --top 300 --select-until 2023-12-31
+```
+
+All shops are added up into one warehouse. The file's cost and price columns
+are empty: the price is the amount invoiced per bottle, and the cost is
+**assumed** from the State's markup of 50% on its cost, which is set by law.
+Lead time and holding rate are assumed as for the first file.
+`--select-until` chooses the products on the days up to a date, so that a
+test on later days does not pick its own products.
+
+The rules of the test were written down before the files were opened: the
+300 products with the largest revenue in 2022 and 2023, four held-out
+periods of 90 days in 2024, every setting of the first file unchanged, and a
+prediction, that the policy trained on shifting demand would cost 3% to 10%
+more than the cheapest rule and would not win. One number comes from this
+file: how far its demand strays from a fit, measured before the earliest
+cut. It is 0.3, half the first file's 0.6. Recorded cost per day in dollars,
+fitted once:
+
+| Policy | Winter (Jan to Apr 2024) | Spring (Apr to Jul) | Summer (Jul to Oct) | Autumn (Oct to Dec) | All four |
+|---|---|---|---|---|---|
+| Newsvendor rule (analytic) | 6,861 | 7,144 | **6,318** | 13,459 | 33,782 |
+| Newsvendor rule, tuned | 6,734 | 6,974 | 6,341 | **12,596** | **32,645** |
+| Newsvendor rule following recent sales, tuned | 6,611 | **6,785** | 6,327 | 13,822 | 33,545 |
+| Base-stock, tuned | 7,675 | 7,554 | 7,436 | 14,381 | 37,046 |
+| Capped base-stock, tuned | 7,749 | 7,752 | 7,434 | 15,982 | 38,916 |
+| Odoo reordering rule, tuned | 8,421 | 8,211 | 8,587 | 15,646 | 40,865 |
+| Learned, trained as before | **6,575** | 7,104 | 6,434 | 12,846 | 32,958 |
+| Learned, trained on shifting demand, following recent sales | 6,903 | 7,084 | 6,849 | 13,974 | 34,809 |
+
+The last row is the mean of three training runs, which differ by less than
+half a percent.
+
+- **The prediction held: here the policy trained on shifting demand does
+  not win.** It costs 4% to 11% more than the cheapest rule of each period,
+  7% more than the tuned newsvendor rule in total, and 6% more than the same
+  network trained as before. Where demand hardly strays, doubting the
+  forecast is paid for and buys nothing.
+- **The plain newsvendor rule, tuned, is the cheapest in total.** The
+  learned policy trained as before is 1% behind, and ahead when everything
+  is refitted every 30 days (32,190 against 32,393).
+- **Rules with a fixed level cost 13% to 19% more:** shops order on
+  weekdays, and a fixed level cannot follow the week. Odoo's rule is the
+  dearest, 25% above.
+- **Here the models' prediction is right.** In the first three periods the
+  classical rules cost 1.00, 0.99 and 0.93 times what the fitted models
+  predicted for those days; on the first file it was two to five times. In
+  the autumn it is 1.5 times: the fitted history holds a last quarter of
+  2022 with 60% more bottles than the two that followed, a surge or an
+  error of the source, and the month factors carry it.
+
+**No rule wins on both files.** Total cost over the four held-out periods of
+each, above the cheapest rule of that file:
+
+| Policy | Gift wholesaler | Drinks wholesaler |
+|---|---|---|
+| Newsvendor rule, tuned | +15% | cheapest |
+| Newsvendor rule following recent sales, tuned | +5% | +3% |
+| Base-stock, tuned | +17% | +13% |
+| Odoo reordering rule, tuned | +10% | +25% |
+| Learned, trained as before | +14% | +1% |
+| Learned, trained on shifting demand, following recent sales | cheapest | +7% |
+
+- **The classical rule that follows recent sales is the only one within 5%
+  of the cheapest on both.** For a company one knows nothing about, it is
+  the safe choice.
+- **The learned policies are each the best or nearly the best on one file
+  and 7% to 14% behind on the other.** Which training suits a company has
+  to be decided from its own history.
+- **How far demand strays may be that decision.** Measured before any test,
+  it was 0.6 where following pays and 0.3 where it does not. Two files do
+  not make a rule.
+
+Both files are sales lists of wholesalers with assumed lead times, and
+neither has stock levels, purchase orders or a company's own rule.
 
 ## An external benchmark
 
