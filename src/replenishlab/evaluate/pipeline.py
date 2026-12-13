@@ -31,6 +31,7 @@ from replenishlab.calibrate import (
     calibrate,
     dataset_until,
     history_replays,
+    level_spread,
     load_profiles,
     validate_twin,
 )
@@ -395,6 +396,80 @@ def replay_history(
     return pd.DataFrame(rows) if rows else None
 
 
+def _period_rows(
+    history: pd.DataFrame | None, ends: dt.date, fitted_until: dt.date, items: int
+) -> pd.DataFrame:
+    """The held-out rows of a replay, marked with the period they belong to."""
+    if history is None:
+        return pd.DataFrame()
+    rows = history[history["demand"].isin([HELD_OUT, REFITTED])].copy()
+    rows.insert(0, "period_end", ends.isoformat())
+    rows.insert(1, "fitted_until", fitted_until.isoformat())
+    rows.insert(2, "calibrated_items", items)
+    return rows
+
+
+def earlier_periods(
+    dataset: Dataset,
+    config: StudyConfig,
+    last_day: dt.date,
+    *,
+    holdout_days: int,
+    periods: int,
+    refit_days: int = 0,
+    progress: Callable[[str], None] | None = None,
+) -> pd.DataFrame:
+    """The held-out test repeated on the periods before the last one (FR-EVA-10).
+
+    For k = ``periods`` - 1 down to 1: the tables as they were known k x
+    ``holdout_days`` days before ``last_day``, their last ``holdout_days``
+    days set aside, profiles fitted and classical rules tuned on the days
+    before, and those days replayed (a second time with refits, when asked).
+    The steps of ``run_backtest`` for the last period, on older tables.
+
+    No learned policy is replayed here: a policy file given to a backtest was
+    trained on profiles that have seen the days these periods hold out.
+    Returns the held-out rows of every period, oldest first.
+    """
+    say = progress or (lambda message: None)
+    light = config.model_copy(update={"scenarios": 2, "stress": False})
+    frames: list[pd.DataFrame] = []
+    for back in range(periods - 1, 0, -1):
+        end = last_day - dt.timedelta(days=back * holdout_days)
+        say(f"the period ending on {end.isoformat()}: fitting, tuning and replaying ...")
+        # The cut tables stay on disk while the period is worked on: later cuts of
+        # them read their config from that folder.
+        with tempfile.TemporaryDirectory() as folder:
+            earlier = dataset_until(dataset, end, Path(folder) / "known")
+            everything = calibrate(earlier)
+            whole = everything.series
+            cut = whole.last_day - dt.timedelta(days=holdout_days)
+            first = (cut - whole.first_day).days + 1
+            if first < HOLDOUT_MIN_FIT_DAYS:
+                raise EvaluationError(
+                    f"the period ending on {end.isoformat()} leaves {first} days to fit on, "
+                    f"fewer than {HOLDOUT_MIN_FIT_DAYS}: ask for fewer periods"
+                )
+            calibration = calibrate(dataset_until(earlier, cut, Path(folder) / "fitted"))
+            company, _ = company_rule(earlier, calibration.profiles)
+            study = run_study(
+                calibration.profiles,
+                light,
+                company=company,
+                classes=[item.demand.demand_class for item in calibration.items],
+            )
+            refits = (
+                refits_during(earlier, study, everything, first, refit_days)
+                if refit_days > 0
+                else []
+            )
+            history = replay_history(
+                study, calibration, config.seed, held_out=(everything, first), refits=refits
+            )
+        frames.append(_period_rows(history, whole.last_day, cut, len(calibration.profiles)))
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
 def history_gap(history: pd.DataFrame | None) -> float | None:
     """Cost on the recorded history over simulated cost, median over the policies.
 
@@ -465,6 +540,7 @@ def run_backtest(
     learned: Sequence[Path] = (),
     holdout_days: int = 0,
     refit_days: int = 0,
+    periods: int = 1,
     progress: Callable[[str], None] | None = None,
 ) -> Backtest:
     """Calibrate a dataset, validate the twin, evaluate, and replay the recorded history.
@@ -474,7 +550,10 @@ def run_backtest(
     days set aside are replayed as a test none of them has seen. With
     ``refit_days`` as well, they are replayed a second time with the
     profiles fitted and the policies tuned again every so many days, as a
-    company that keeps its figures up to date would live them.
+    company that keeps its figures up to date would live them. With
+    ``periods`` above one, the same test is repeated on that many periods:
+    the tables cut ``holdout_days`` days earlier each time (FR-EVA-10). The
+    report is about the last period; one table compares them all.
 
     Raises ``CalibrationError`` when the data cannot be calibrated and
     ``EvaluationError`` when a policy file cannot be used, too little
@@ -486,8 +565,13 @@ def run_backtest(
             f"refitting every {refit_days} days needs more than {refit_days} days set aside "
             f"(--holdout-days is {holdout_days})"
         )
+    if periods > 1 and holdout_days <= 0:
+        raise EvaluationError(
+            "--periods repeats the held-out test: give the days of a period with --holdout-days"
+        )
     held_out: tuple[Calibration, int] | None = None
     fitted_on = dataset
+    cut: dt.date | None = None
     if holdout_days > 0:
         say(f"setting the last {holdout_days} days aside ...")
         everything = calibrate(dataset)
@@ -497,6 +581,14 @@ def run_backtest(
             raise EvaluationError(
                 f"setting {holdout_days} days aside leaves fewer than {HOLDOUT_MIN_FIT_DAYS} "
                 "days to fit on"
+            )
+        left = (cut - whole.first_day).days + 1 - (periods - 1) * holdout_days
+        if periods > 1 and left < HOLDOUT_MIN_FIT_DAYS:
+            fit_days = (cut - whole.first_day).days + 1
+            possible = 1 + (fit_days - HOLDOUT_MIN_FIT_DAYS) // holdout_days
+            raise EvaluationError(
+                f"{periods} periods of {holdout_days} days need more history than this: "
+                f"it allows {possible}"
             )
         with tempfile.TemporaryDirectory() as folder:
             fitted_on = dataset_until(dataset, cut, Path(folder))
@@ -523,6 +615,26 @@ def run_backtest(
     say("replaying the recorded history ...")
     history = replay_history(study, calibration, config.seed, held_out=held_out, refits=refits)
     note, sentences = sample_explanations(study, calibration, config.seed, company is not None)
+    compared: pd.DataFrame | None = None
+    earliest = cut if cut is not None else calibration.series.last_day
+    if periods > 1 and held_out is not None and cut is not None:
+        whole = held_out[0].series
+        before = earlier_periods(
+            dataset,
+            config,
+            whole.last_day,
+            holdout_days=holdout_days,
+            periods=periods,
+            refit_days=refit_days,
+            progress=progress,
+        )
+        compared = pd.concat(
+            [before, _period_rows(history, whole.last_day, cut, len(profiles))], ignore_index=True
+        )
+        earliest = dt.date.fromisoformat(str(compared["fitted_until"].min()))
+    say("measuring how far demand strays from a fit ...")
+    known = held_out[0].series if held_out is not None else calibration.series
+    spread = level_spread(dataset, known, earliest, holdout_days if holdout_days > 0 else 90)
 
     quality = dataset.quality
     counts = quality.verdict_counts
@@ -619,6 +731,8 @@ def run_backtest(
         ]
         + list(twin.notes),
         history=history,
+        periods=compared,
+        spread=None if spread is None else spread.as_dict(),
         refit_days=refit_days if refits else 0,
         explanations=sentences,
         explanations_note=note,

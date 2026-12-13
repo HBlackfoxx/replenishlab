@@ -409,6 +409,16 @@ def backtest(
             "by then. Each refit costs a calibration and a tuning.",
         ),
     ] = 0,
+    periods: Annotated[
+        int,
+        typer.Option(
+            "--periods",
+            min=1,
+            help="With --holdout-days N: repeat the held-out test on this many periods of N "
+            "days, the tables cut N days earlier each time, and compare the rules across "
+            "them. One season is not a verdict. Each period costs about a backtest.",
+        ),
+    ] = 1,
 ) -> None:
     """From a data folder to the full report: validate, calibrate, evaluate, replay history.
 
@@ -443,6 +453,7 @@ def backtest(
             learned=policy or (),
             holdout_days=holdout_days,
             refit_days=refit_days,
+            periods=periods,
             progress=typer.echo,
         )
     except ImportError as error:

@@ -1,13 +1,14 @@
 """The ``evaluate``, ``backtest`` and ``convert`` commands and what they run.
 
-Requirements FR-CLI-05, FR-CLI-06, FR-ING-05, FR-EVA-06, FR-EVA-07; success
-criteria S5, S6 and S8.
+Requirements FR-CLI-05, FR-CLI-06, FR-ING-05, FR-EVA-06, FR-EVA-07, FR-EVA-10
+and FR-CAL-11; success criteria S5, S6 and S8.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import datetime as dt
+import itertools
 import json
 from pathlib import Path
 
@@ -32,6 +33,7 @@ from replenishlab.evaluate import (
     run_backtest,
 )
 from replenishlab.evaluate.pipeline import company_rule, history_gap, recommended_policy
+from replenishlab.evaluate.report import periods_table
 from replenishlab.schema import ConfigError, load_dataset
 from tests.test_evaluate_study import SECTIONS
 
@@ -253,6 +255,107 @@ def test_the_days_held_out_can_be_replayed_with_refits(company: Path, tmp_path: 
     assert "needs more than 20 days set aside" in alone.output
     too_long = runner.invoke(app, [*arguments, "--holdout-days", "60", "--refit-days", "60"])
     assert too_long.exit_code == 2
+
+
+def test_the_held_out_test_can_be_repeated_on_several_periods(
+    company: Path, run: Path, tmp_path: Path
+) -> None:
+    """Requirement FR-EVA-10: one season is not a verdict."""
+    out = tmp_path / "run"
+    common = ["backtest", str(company), "--out", str(out), *QUICK, "--no-stress"]
+    result = runner.invoke(app, [*common, "--holdout-days", "60", "--periods", "3"])
+    assert result.exit_code == 0, result.output
+    assert result.output.count("fitting, tuning and replaying") == 2  # the two earlier periods
+    data = json.loads((out / "evaluation_report.json").read_text(encoding="utf-8"))
+    (table,) = data["periods"]
+    assert table["kind"] == "held out"
+    ends = [dt.date.fromisoformat(period["end"]) for period in table["periods"]]
+    assert len(ends) == 3 and ends == sorted(ends)
+    assert all(0 < (later - earlier).days <= 60 for earlier, later in itertools.pairwise(ends))
+    for period, end in zip(table["periods"], ends, strict=True):
+        # Each period is fitted on the days before its own 60.
+        assert (end - dt.date.fromisoformat(period["fitted_until"])).days == 60
+        assert period["items"] > 0
+        assert period["recorded_over_predicted"] > 0
+    # The last period is the held-out test of the report itself.
+    held = {
+        row["policy"]: row["cost_per_day"] for row in data["history"] if row["demand"] == "held out"
+    }
+    assert {rule["policy"] for rule in table["rules"]} == set(held)
+    for rule in table["rules"]:
+        assert len(rule["cost_per_day"]) == 3
+        assert rule["cost_per_day"][-1] == pytest.approx(held[rule["policy"]])
+        assert rule["total"] == pytest.approx(sum(rule["cost_per_day"]))
+        assert rule["worst_distance"] >= 0
+    labels = {rule["label"] for rule in table["rules"]}
+    assert {period["cheapest"] for period in table["periods"]} <= labels
+
+    # How far demand strays is measured on the days just before the earliest cut.
+    spread = data["level_spread"]
+    earliest = min(dt.date.fromisoformat(period["fitted_until"]) for period in table["periods"])
+    assert dt.date.fromisoformat(spread["fitted_until"]) == earliest - dt.timedelta(days=60)
+    assert spread["days"] == 60
+    assert spread["value"] == round((spread["plain"] + spread["robust"]) / 2, 1)
+    markdown = (out / "evaluation_report.md").read_text(encoding="utf-8")
+    assert "### On several held-out periods" in markdown
+    assert "Worst distance to the cheapest" in markdown
+    assert "### How far demand strays from a fit" in markdown
+
+    # A plain backtest compares no periods, and measures the figure on its last 90 days.
+    plain = json.loads((run / "evaluation_report.json").read_text(encoding="utf-8"))
+    assert plain["periods"] is None
+    assert plain["level_spread"]["days"] == 90
+    assert "### On several held-out periods" not in (run / "evaluation_report.md").read_text(
+        encoding="utf-8"
+    )
+
+    alone = runner.invoke(app, [*common, "--periods", "2"])
+    assert alone.exit_code == 2
+    assert "--holdout-days" in alone.output
+    too_many = runner.invoke(app, [*common, "--holdout-days", "60", "--periods", "12"])
+    assert too_many.exit_code == 2
+    assert "it allows" in too_many.output
+
+
+def test_periods_are_compared_rule_by_rule() -> None:
+    def rows(end: str, costs: dict[str, float], kind: str = "held out") -> list[dict[str, object]]:
+        return [
+            {
+                "period_end": end,
+                "fitted_until": "2024-01-01",
+                "calibrated_items": 10,
+                "policy": policy,
+                "label": policy.title(),
+                "demand": kind,
+                "cost_per_day": cost,
+                "simulated_cost_per_day": 100.0,
+            }
+            for policy, cost in costs.items()
+        ]
+
+    frame = pd.DataFrame(
+        [
+            *rows("2024-03-31", {"steady": 110.0, "nimble": 100.0, "company": 300.0}),
+            *rows(
+                "2024-06-29", {"steady": 100.0, "nimble": 150.0, "company": 90.0, "learned": 95.0}
+            ),
+        ]
+    )
+    table = periods_table(frame)
+    assert table is not None
+    by_policy = {rule["policy"]: rule for rule in table["rules"]}
+    assert by_policy["steady"]["total"] == 210.0
+    assert by_policy["steady"]["worst_distance"] == pytest.approx(100.0 / 90.0 - 1.0)
+    assert by_policy["nimble"]["worst_distance"] == pytest.approx(150.0 / 90.0 - 1.0)
+    # A rule that was not replayed everywhere has a gap and no total.
+    assert by_policy["learned"]["cost_per_day"] == [None, 95.0]
+    assert by_policy["learned"]["total"] is None
+    assert by_policy["learned"]["worst_distance"] is None
+    first, second = table["periods"]
+    assert (first["cheapest"], second["cheapest"]) == ("Nimble", "Company")
+    # The company's own rule is left out of recorded over predicted, as in the limits.
+    assert first["recorded_over_predicted"] == pytest.approx(1.05)
+    assert periods_table(frame, "held out, refitted") is None
 
 
 def test_how_far_demand_strays_needs_history_and_days_no_test_holds(company: Path) -> None:

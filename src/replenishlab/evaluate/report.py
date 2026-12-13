@@ -62,6 +62,8 @@ class ReportContext:
     twin: str | None = None
     twin_messages: list[str] = field(default_factory=list)
     history: pd.DataFrame | None = None
+    periods: pd.DataFrame | None = None
+    spread: dict[str, Any] | None = None
     refit_days: int = 0
     explanations: list[str] = field(default_factory=list)
     explanations_note: str = ""
@@ -341,6 +343,100 @@ def training_runs(study: Study) -> dict[str, Any] | None:
 # --------------------------------------------------------------------------------------
 
 
+def periods_table(frame: pd.DataFrame, kind: str = "held out") -> dict[str, Any] | None:
+    """Several held-out periods side by side (FR-EVA-10).
+
+    Per period: its days, the cheapest rule, and recorded cost over the cost
+    the fitted models predicted (median over the rules, the company's own
+    left out as in ``history_gap``). Per rule: its cost per day in each
+    period, the total, and its worst distance above the cheapest rule of a
+    period. A rule that was not replayed on every period (a learned policy)
+    has no total. None when no period has rows of this kind.
+    """
+    rows = frame[frame["demand"] == kind]
+    if rows.empty:
+        return None
+    ends = sorted(str(end) for end in rows["period_end"].unique())
+    cost: dict[str, dict[str, float]] = {}
+    labels: dict[str, str] = {}
+    described = []
+    for end in ends:
+        part = rows[rows["period_end"] == end]
+        records = part.to_dict("records")
+        for row in records:
+            cost.setdefault(str(row["policy"]), {})[end] = float(row["cost_per_day"])
+            labels[str(row["policy"])] = str(row["label"])
+        judged = part[(part["policy"] != "company") & (part["simulated_cost_per_day"] > 0)]
+        cheapest = min(records, key=lambda row: float(row["cost_per_day"]))
+        described.append(
+            {
+                "end": end,
+                "fitted_until": str(part["fitted_until"].iloc[0]),
+                "items": int(part["calibrated_items"].iloc[0]),
+                "cheapest": str(cheapest["label"]),
+                "recorded_over_predicted": None
+                if judged.empty
+                else float((judged["cost_per_day"] / judged["simulated_cost_per_day"]).median()),
+            }
+        )
+    lowest = {end: min(costs[end] for costs in cost.values() if end in costs) for end in ends}
+    rules = []
+    for policy, costs in cost.items():
+        everywhere = all(end in costs for end in ends)
+        rules.append(
+            {
+                "policy": policy,
+                "label": labels[policy],
+                "cost_per_day": [costs.get(end) for end in ends],
+                "total": sum(costs.values()) if everywhere else None,
+                "worst_distance": max(costs[end] / lowest[end] - 1.0 for end in ends)
+                if everywhere
+                else None,
+            }
+        )
+    return {"kind": kind, "periods": described, "rules": rules}
+
+
+def _periods_lines(table: dict[str, Any]) -> list[str]:
+    spans = []
+    for period in table["periods"]:
+        first = dt.date.fromisoformat(period["fitted_until"]) + dt.timedelta(days=1)
+        spans.append(f"{first.isoformat()} to {period['end']}")
+    best = min(
+        (rule["total"] for rule in table["rules"] if rule["total"] is not None), default=None
+    )
+    rows = []
+    for rule in table["rules"]:
+        total = rule["total"]
+        rows.append(
+            [
+                rule["label"],
+                *("-" if cost is None else _money(cost) for cost in rule["cost_per_day"]),
+                "-"
+                if total is None
+                else ("**" + _money(total) + "**" if total == best else _money(total)),
+                "-" if rule["worst_distance"] is None else _percent(rule["worst_distance"]),
+            ]
+        )
+    lines = _table(["Policy", *spans, "All periods", "Worst distance to the cheapest"], rows)
+    gaps = [period["recorded_over_predicted"] for period in table["periods"]]
+    lines.extend(
+        [
+            "",
+            "Cheapest rule of each period: "
+            + "; ".join(period["cheapest"] for period in table["periods"])
+            + ". Recorded cost over what the fitted models predicted for the same days (median "
+            "over the rules): "
+            + ", ".join("-" if gap is None else f"{gap:.2f}" for gap in gaps)
+            + ". Items: "
+            + ", ".join(str(period["items"]) for period in table["periods"])
+            + ".",
+            "",
+        ]
+    )
+    return lines
+
+
 def _cell(value: object) -> str:
     return str(value).replace("|", "\\|").replace("\n", " ")
 
@@ -451,6 +547,14 @@ def as_dict(study: Study, context: ReportContext) -> dict[str, Any]:
         "history": None
         if context.history is None
         else json.loads(context.history.to_json(orient="records")),
+        "periods": None
+        if context.periods is None
+        else [
+            table
+            for kind in ("held out", "held out, refitted")
+            if (table := periods_table(context.periods, kind)) is not None
+        ],
+        "level_spread": context.spread,
         "explanations": list(context.explanations),
         "budgets": {
             "tuning": {
@@ -692,6 +796,53 @@ def render_markdown(study: Study, context: ReportContext) -> str:
             )
         )
         lines.append("")
+    if context.periods is not None and not context.periods.empty:
+        lines.extend(
+            [
+                "### On several held-out periods",
+                "",
+                "One held-out period is one season, and the cheapest rule of one season is "
+                "not always the cheapest of the next. The same test, repeated: the tables cut "
+                "at earlier dates, the last days of each cut set aside, the profiles fitted "
+                "and the rules tuned on the days before, those days replayed. Cost per day, "
+                "summed over the items of each period. A rule to rely on is one that stays "
+                "close to the cheapest in every period, which the last column measures."
+                + (
+                    " The learned policy is replayed on the last period only: its file was "
+                    "trained on profiles that have seen the days the earlier periods hold out."
+                    if "learned" in study.outcomes
+                    else ""
+                ),
+                "",
+            ]
+        )
+        for kind in ("held out", "held out, refitted"):
+            compared = periods_table(context.periods, kind)
+            if compared is None:
+                continue
+            if kind != "held out":
+                lines.extend([f"Refitted every {context.refit_days} days:", ""])
+            lines.extend(_periods_lines(compared))
+    if context.spread is not None:
+        strays = context.spread
+        lines.extend(
+            [
+                "### How far demand strays from a fit",
+                "",
+                f"Fitted on the days up to {strays['fitted_until']} and compared with the "
+                f"{strays['days']} days that follow, which no test above holds out: over "
+                f"{strays['items']} items, sales stood away from what the profiles expected "
+                f"with a spread of **{strays['value']:.1f}** (standard deviation of the "
+                f"logarithm of sales over forecast {strays['plain']:.2f}; judged from the "
+                f"middle half of the items {strays['robust']:.2f}; median of sales over "
+                f"forecast {strays['median_ratio']:.2f}). On the two public sales files "
+                "measured so far, a rule or a learned policy that follows recent sales was "
+                "the cheapest where this figure was 0.5 to 0.6, and the plain tuned "
+                "newsvendor rule where it was 0.2 to 0.3. It is also the `shift.spread` to "
+                "train a policy on shifting demand with.",
+                "",
+            ]
+        )
 
     # ---------------------------------------------------------------- by class
     lines.extend(
