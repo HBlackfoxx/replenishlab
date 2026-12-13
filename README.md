@@ -46,6 +46,7 @@ ERP exports ──► canonical tables ──► calibrated simulator ──► 
 | `replenishlab backtest` | Does all of it on a data folder in one command: validate, calibrate, check the twin, evaluate, replay the recorded history |
 | `replenishlab convert` | Converts a public dataset you have obtained (UCI Online Retail, the State of Iowa's liquor sales) into the tables |
 | `replenishlab extract-odoo` | Reads an Odoo 19 or 20 database into the tables through its JSON-2 API, read-only |
+| `replenishlab recommend` | Writes an order list for a data folder: what to order now, item by item, with the reason. No server, no connector |
 | `replenishlab serve` | Starts the policy server: order recommendations over HTTP for the items of a calibrated folder, with a decision log (needs the `serve` extra) |
 | `replenishlab export-decisions` | Writes the decision log as a table: each recommendation, the state it was made in, and what the planner ordered |
 

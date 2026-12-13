@@ -4,6 +4,7 @@
 application is in ``replenishlab.serve.app`` and needs the ``serve`` extra.
 """
 
+from replenishlab.serve.batch import order_list
 from replenishlab.serve.log import DecisionLog, export_log
 from replenishlab.serve.recommender import (
     GuardBand,
@@ -23,4 +24,5 @@ __all__ = [
     "Recommender",
     "ServingSettings",
     "export_log",
+    "order_list",
 ]

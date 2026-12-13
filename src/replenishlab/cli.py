@@ -49,7 +49,14 @@ from replenishlab.schema import (
     load_dataset,
     write_reports,
 )
-from replenishlab.serve import DecisionLog, GuardBand, Recommender, ServingSettings, export_log
+from replenishlab.serve import (
+    DecisionLog,
+    GuardBand,
+    Recommender,
+    ServingSettings,
+    export_log,
+    order_list,
+)
 from replenishlab.sim import ItemProfile
 from replenishlab.synth import generate_company, load_synth_config, write_company
 
@@ -557,6 +564,94 @@ def serve(
         uvicorn.run(create_app(server), host=host, port=port, log_level="warning")
     finally:
         log.close()
+
+
+@app.command()
+def recommend(
+    data_dir: Annotated[
+        Path, typer.Argument(help="Folder with the canonical tables (CSV or Parquet).")
+    ],
+    run: Annotated[
+        Path | None,
+        typer.Option(
+            "--run",
+            help="Folder written by `calibrate` or `backtest` for this data (holds "
+            "profiles.json). Default: .local/runs/<dataset>/calibrate, else .../backtest.",
+        ),
+    ] = None,
+    policy: Annotated[
+        Path | None,
+        typer.Option("--policy", help="A trained policy file. Without it: the classical policy."),
+    ] = None,
+    classical: Annotated[
+        str, typer.Option("--classical", help="The tuned classical policy.")
+    ] = ServingSettings.classical,
+    out: Annotated[
+        Path | None,
+        typer.Option("--out", help="The file to write. Default: order_list.csv in the run folder."),
+    ] = None,
+) -> None:
+    """Write an order list for a data folder: what to order now, item by item.
+
+    For a company whose ERP has no connector. "Now" is the day after the last
+    day of the demand table. Stock on hand is the last stock snapshot carried
+    forward with the movements recorded since; what is on order is every
+    purchase order line without a receipt. Each line carries the quantity,
+    the stock level it aims at, what the classical rule would order and a
+    sentence saying why. No server is started and nothing is sent anywhere.
+
+    The profiles should be fitted on all the history: run `calibrate` first.
+    A backtest with --holdout-days leaves profiles that stop before the days
+    it set aside. Exit code 2: the data cannot be used, or the run folder has
+    no profiles.
+    """
+    try:
+        dataset = load_dataset(data_dir)
+    except DatasetError as error:
+        typer.echo(f"Error: {error}", err=True)
+        raise typer.Exit(2) from error
+    if run is not None:
+        run_dir = run
+    else:
+        fitted = DEFAULT_RUNS_DIR / dataset.name / "calibrate"
+        tested = DEFAULT_RUNS_DIR / dataset.name / "backtest"
+        run_dir = fitted if (fitted / "profiles.json").is_file() else tested
+    if not (run_dir / "profiles.json").is_file():
+        typer.echo(
+            f"Error: {run_dir} holds no profiles.json. Run `replenishlab calibrate {data_dir}` "
+            "first (or `backtest`), or point --run at the folder it wrote.",
+            err=True,
+        )
+        raise typer.Exit(2)
+    try:
+        recommender = Recommender.from_folder(
+            run_dir,
+            policy=policy,
+            settings=ServingSettings(classical=classical),
+            progress=typer.echo,
+        )
+        orders = order_list(dataset, recommender)
+    except (OSError, ValueError, KeyError) as error:
+        typer.echo(f"Error: no order list could be made ({error})", err=True)
+        raise typer.Exit(2) from error
+    if recommender.learned_problem is not None:
+        typer.echo(
+            f"  the policy file could not be used ({recommender.learned_problem}): "
+            "answering with the classical policy"
+        )
+    path = out if out is not None else run_dir / "order_list.csv"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    orders.to_csv(path, index=False, lineterminator="\n")
+    quantity = orders["recommended_qty"]
+    to_order = quantity.fillna(0) > 0
+    without = int(quantity.isna().sum())
+    typer.echo(
+        f"Order list for {dataset.name} on {orders['as_of'].iloc[0]}: {len(orders)} items, "
+        f"{int(to_order.sum())} to order ({float(quantity[to_order].sum()):,.0f} units in all)"
+        + (f", {without} without a recommendation" if without else "")
+    )
+    typer.echo(f"  policy: {recommender.policy_version}")
+    typer.echo(f"  file:   {path}")
 
 
 @app.command("export-decisions")
