@@ -8,10 +8,11 @@
 > company's catalogue is not there yet. Calibration and the backtest have
 > been checked on synthetic companies and run on one public sales file,
 > where a forecast that follows recent sales is what pays on held-out days
-> (a classical rule reading one, and by a small margin a learned policy
-> trained on demand that shifts) and every rule still costs about twice to
-> five times what the fitted models predict, least when the history holds a
-> second year (see "Public data"); never on a real company's full export.
+> (a classical rule reading one and, cheapest in total over four held-out
+> periods, a learned policy trained on demand that shifts) and every rule
+> still costs about twice to five times what the fitted models predict,
+> least when the history holds a second year (see "Public data"); never on
+> a real company's full export.
 > A policy server and an Odoo add-on exist; the add-on runs on Odoo 20 and
 > has been tried on a demo database only.
 
@@ -536,9 +537,46 @@ two years or refitted every 30 days:
   of 0.5 to 0.6 (in logarithm; `shift: {spread: 0.6}` here). Those days all
   lie before the cut.
 
-The margin is small, and this is one file and one held-out season, learned
-from a single earlier autumn. A replay of a history has no interval around
-it: the spread over training runs is the only one shown.
+**The same test on three other periods.** The margin is small, and one
+held-out season proves little: every choice above was made while looking at
+that autumn. So the test was repeated on three earlier periods of the file
+that nothing had been judged on, with every setting frozen. The file is cut
+at an earlier date, its last 90 days are set aside, the profiles are fitted
+on the days before (261 to 279 items), one policy is trained on them (three
+runs) and the 90 days are replayed. Recorded cost per day, fitted once:
+
+| Policy | Winter (Dec 2010 to Mar 2011) | Spring (Mar to Jun 2011) | Summer (Jun to Sep 2011) | Autumn (Sep to Dec 2011, above) | All four |
+|---|---|---|---|---|---|
+| Newsvendor rule (analytic) | **337** | 471 | 369 | 789 | 1,966 |
+| Newsvendor rule, tuned | 345 | 434 | 335 | 714 | 1,828 |
+| Newsvendor rule following recent sales, tuned | 347 | 361 | 340 | 612 | 1,660 |
+| Base-stock, tuned | 349 | 424 | **309** | 777 | 1,859 |
+| Capped base-stock, tuned | 348 | 436 | 312 | 822 | 1,919 |
+| Odoo reordering rule, tuned | 341 | 423 | 326 | 658 | 1,748 |
+| Learned, trained as before | 352 | 427 | 325 | 702 | 1,806 |
+| Learned, trained on shifting demand, following recent sales | 351 (348 to 354) | **312** (311 to 313) | 321 (319 to 325) | **601** (595 to 607) | **1,585** |
+
+- **It holds beyond the one autumn, but not as "always the cheapest".** The
+  policy trained on shifting demand is the cheapest in spring, by 14%, and
+  in autumn, by 2%. In summer tuned base-stock is 4% cheaper, and in the
+  winter after Christmas the newsvendor formula nobody tuned is, also by
+  4%.
+- **The cheapest rule changes with the period, and this policy is the only
+  one that stays close to it.** It is never more than 4% above the cheapest
+  rule of a period; the classical following rule is up to 16% above, every
+  other rule 35% or more. Over the four periods it costs 5% less than the
+  classical following rule and 12% less than the same network trained as
+  before.
+- **In the quiet winter nothing separates the rules:** all eight lie within
+  5% of each other, and the two learned policies are the two dearest.
+- **Refitted every 30 days it is again the cheapest in total** (1,575
+  against 1,635 for the classical following rule).
+
+What this still is: one retailer's file. The four periods share its items
+and its history, the list of items was drawn from the whole two years, and
+the spread of 0.6 was measured on what became the summer's held-out days. A
+replay of a history has no interval around it: the spread over training
+runs is the only one shown.
 
 The whole catalogue (2,186 items fitted, twenty-four minutes) says the same.
 The fixed-level rules cost about 1.4 times the prediction on the fitted
