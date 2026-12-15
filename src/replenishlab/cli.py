@@ -42,6 +42,7 @@ from replenishlab.evaluate import (
     run_evaluation,
     write_report,
 )
+from replenishlab.evaluate.report import periods_table
 from replenishlab.schema import (
     ConfigError,
     DatasetError,
@@ -465,7 +466,25 @@ def backtest(
     calibration_path, _, profiles_path = write_calibration(result.calibration, result.twin, out_dir)
     markdown_path, json_path = write_report(result.study, result.context, out_dir)
     typer.echo(f"  {len(result.calibration.items)} items calibrated; {result.twin.status_line()}")
+    history = result.context.history
+    held = None if history is None else history[history["demand"] == "held out"]
+    if held is not None and not held.empty:
+        typer.echo("  simulated on the fitted models:")
     _echo_headline(result.study)
+    if held is not None and not held.empty:
+        # The test that counts comes last, where the eye lands.
+        typer.echo(f"  recorded on the {holdout_days} days set aside, which nothing had seen:")
+        for row in held.sort_values("cost_per_day").to_dict("records"):
+            typer.echo(f"  {row['cost_per_day']:14,.2f} per day  {row['label']}")
+    compared = None if result.context.periods is None else periods_table(result.context.periods)
+    if compared is not None:
+        typer.echo(
+            f"  recorded over {len(compared['periods'])} periods of {holdout_days} days: total, "
+            "and worst distance above the cheapest rule of a period:"
+        )
+        complete = [rule for rule in compared["rules"] if rule["total"] is not None]
+        for rule in sorted(complete, key=lambda rule: float(rule["total"])):
+            typer.echo(f"  {rule['total']:14,.2f}  {rule['worst_distance']:6.1%}  {rule['label']}")
     typer.echo(f"  data quality: {quality_path}")
     typer.echo(f"  calibration:  {calibration_path}")
     typer.echo(f"  profiles:     {profiles_path}")
