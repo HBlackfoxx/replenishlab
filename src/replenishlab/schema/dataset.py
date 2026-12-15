@@ -88,6 +88,9 @@ class QualityReport:
         if self.blocked:
             return "Cannot continue: " + "; ".join(self.blocked) + "."
         if self.n_errors:
+            usable = self.verdict_counts[Verdict.USABLE] + self.verdict_counts[Verdict.WARNINGS]
+            if not usable:
+                return f"{self.n_errors} error(s), and no item is left that can be used."
             return (
                 f"{self.n_errors} error(s): the affected rows or items are left out, "
                 "the rest can be used."

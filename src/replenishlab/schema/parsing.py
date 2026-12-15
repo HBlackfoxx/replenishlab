@@ -109,7 +109,15 @@ def find_table_file(data_dir: Path, table: Table, log: IssueLog) -> Path | None:
                     "DQ-01",
                     Severity.ERROR,
                     f"required table is missing: expected {candidates[0].name} "
-                    f"or {candidates[1].name} in {data_dir}",
+                    f"or {candidates[1].name} in {data_dir}"
+                    + (
+                        ". If you have no purchase orders to export, add a "
+                        "purchase_orders.csv holding its header line only and state the "
+                        "lead time in replenishlab.yaml (calibration: "
+                        "{assumed_lead_time_days: 7})"
+                        if table.name == "purchase_orders"
+                        else ""
+                    ),
                     table=table.name,
                     file=candidates[0].name,
                 )
@@ -492,7 +500,12 @@ def parse_table(
                 Issue(
                     "DQ-01",
                     Severity.ERROR,
-                    "required column is missing",
+                    "required column is missing"
+                    + (
+                        f" (the file has: {', '.join(str(name) for name in raw.columns[:12])})"
+                        if len(raw.columns)
+                        else ""
+                    ),
                     table=table.name,
                     file=path.name,
                     column=column.name,

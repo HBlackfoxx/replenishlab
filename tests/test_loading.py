@@ -310,3 +310,32 @@ def test_column_names_are_read_whatever_their_spelling(tmp_path: Path) -> None:
     assert "Item Id" in (folder / "items.csv").read_text(encoding="utf-8").splitlines()[0]
     dataset = assert_same_tables(tmp_path / "clean", folder)
     assert notes(dataset) == set()
+
+
+def test_a_missing_column_says_what_the_file_holds(tmp_path: Path) -> None:
+    def french(table: str, frame: pd.DataFrame) -> pd.DataFrame:
+        return frame.rename(columns={"item_id": "Article"}) if table == "items" else frame
+
+    report = load_dataset(exported(tmp_path, french)).quality
+    assert report.exit_code == 2
+    (issue,) = [issue for issue in report.log.issues("DQ-01") if issue.column == "item_id"]
+    assert issue.message.startswith("required column is missing (the file has: Article, unit_cost")
+
+
+def test_a_missing_purchase_orders_table_says_what_to_do(tmp_path: Path) -> None:
+    folder = write_tables(tmp_path, base_tables())
+    (folder / "purchase_orders.csv").unlink()
+    report = load_dataset(folder).quality
+    assert report.exit_code == 2
+    (issue,) = report.log.issues("DQ-01")
+    assert "holding its header line only" in issue.message
+    assert "assumed_lead_time_days" in issue.message
+
+
+def test_the_status_says_so_when_no_item_is_left(tmp_path: Path) -> None:
+    short = load_dataset(write_tables(tmp_path / "short", base_tables(days=50))).quality
+    assert "no item is left that can be used" in short.status_line()
+    tables = base_tables()
+    tables["items"][0]["moq"] = "10"  # item A alone is excluded
+    partly = load_dataset(write_tables(tmp_path / "partly", tables)).quality
+    assert "the rest can be used" in partly.status_line()
