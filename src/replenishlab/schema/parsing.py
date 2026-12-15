@@ -18,6 +18,7 @@ written day/month/year, and column names spelled "Item ID" for ``item_id``.
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -169,7 +170,45 @@ def _canonical_name(name: object, table: Table) -> str:
     return folded if folded in table.column_names else written
 
 
-def _read_file(table: Table, path: Path, log: IssueLog) -> pd.DataFrame | None:
+def _renamed(
+    raw: pd.DataFrame, table: Table, path: Path, log: IssueLog, renames: Mapping[str, str]
+) -> pd.DataFrame | None:
+    """Give the export's own column names the names of the schema (FR-ING-08).
+
+    ``renames`` maps a column of the table to the name the export gives it.
+    A file that already bears the documented name is left as it is (a
+    dataset written back by the tool does). Both names in one file are two
+    candidates for one column: an error.
+    """
+    for column, source in renames.items():
+        wanted = source.strip()
+        names = [str(name) for name in raw.columns]
+        found = [name for name in names if name == wanted] or [
+            name for name in names if name.strip().casefold() == wanted.casefold()
+        ]
+        if not found or found[0] == column:
+            continue
+        if column in names:
+            log.add(
+                Issue(
+                    "DQ-01",
+                    Severity.ERROR,
+                    f"two columns for one: the file has {column!r}, and replenishlab.yaml says "
+                    f"{column} is in column {found[0]!r}",
+                    table=table.name,
+                    file=path.name,
+                    column=column,
+                )
+            )
+            return None
+        raw = raw.rename(columns={found[0]: column})
+        _note(log, table, path, f"column {found[0]!r} read as {column}", column)
+    return raw
+
+
+def _read_file(
+    table: Table, path: Path, log: IssueLog, renames: Mapping[str, str] | None = None
+) -> pd.DataFrame | None:
     """Read a file as raw cells, indexed by source row number."""
     try:
         if path.suffix == ".csv":
@@ -196,6 +235,11 @@ def _read_file(table: Table, path: Path, log: IssueLog) -> pd.DataFrame | None:
     raw = raw.reset_index(drop=True)
     raw.index = pd.RangeIndex(first_row, first_row + len(raw), name="row")
     raw.columns = pd.Index([_canonical_name(name, table) for name in raw.columns])
+    if renames:
+        renamed = _renamed(raw, table, path, log, renames)
+        if renamed is None:
+            return None
+        raw = renamed
     duplicated = sorted({str(name) for name in raw.columns[raw.columns.duplicated()]})
     if duplicated:
         log.add(
@@ -469,15 +513,20 @@ def _absent_column(column: Column, index: pd.Index) -> pd.Series:
 
 
 def parse_table(
-    table: Table, path: Path, log: IssueLog, date_order: str | None = None
+    table: Table,
+    path: Path,
+    log: IssueLog,
+    date_order: str | None = None,
+    renames: Mapping[str, str] | None = None,
 ) -> ParsedTable | None:
     """Read and type one table file. Returns None when the file cannot be read.
 
     ``date_order`` is what tables read earlier showed about dates written year
     last ("day" or "month" first); it applies where this table's own dates do
-    not tell.
+    not tell. ``renames`` says which column of the export holds a column of
+    the table (the ``columns`` key of the dataset config).
     """
-    raw = _read_file(table, path, log)
+    raw = _read_file(table, path, log, renames)
     if raw is None:
         return None
     semicolons = False
@@ -501,6 +550,12 @@ def parse_table(
                     "DQ-01",
                     Severity.ERROR,
                     "required column is missing"
+                    + (
+                        f": replenishlab.yaml says it is in column {renames[column.name]!r}, "
+                        "which the file does not have"
+                        if renames and column.name in renames
+                        else ""
+                    )
                     + (
                         f" (the file has: {', '.join(str(name) for name in raw.columns[:12])})"
                         if len(raw.columns)

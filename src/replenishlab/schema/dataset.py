@@ -200,7 +200,8 @@ def load_dataset(data_dir: Path | str, *, max_examples: int = 1000) -> Dataset:
     for table in TABLES:
         file = find_table_file(path, table, log)
         files[table.name] = file.name if file else None
-        result = parse_table(table, file, log, date_order) if file else None
+        renames = config.columns.get(table.name)
+        result = parse_table(table, file, log, date_order, renames) if file else None
         if result is not None and date_order is None:
             date_order = result.date_order
         if result is not None and result.usable:

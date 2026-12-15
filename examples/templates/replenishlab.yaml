@@ -12,3 +12,14 @@ costs:
 review_period_days: 1         # how often orders can be placed: 1 = every day, 7 = once a week
 # calibration:
 #   assumed_lead_time_days: 7 # only if you have no purchase orders to export
+
+# If your export names its columns differently, say where each one is: on the left
+# the column of the template, on the right the name in your file. Then the export
+# can be used as it comes, without renaming anything.
+# columns:
+#   items:
+#     item_id: Article
+#     unit_cost: Prix d'achat
+#   demand:
+#     date: Datum
+#     quantity: Menge

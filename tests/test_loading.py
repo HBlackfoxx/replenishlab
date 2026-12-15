@@ -339,3 +339,96 @@ def test_the_status_says_so_when_no_item_is_left(tmp_path: Path) -> None:
     tables["items"][0]["moq"] = "10"  # item A alone is excluded
     partly = load_dataset(write_tables(tmp_path / "partly", tables)).quality
     assert "the rest can be used" in partly.status_line()
+
+
+# --------------------------------------------------------------------------------------
+# Column names in another language (FR-ING-08)
+# --------------------------------------------------------------------------------------
+
+FRENCH = {
+    "items": {"item_id": "Article", "unit_cost": "Prix d'achat"},
+    "demand": {"item_id": "Article", "date": "Date de vente", "quantity": "Quantité"},
+    "stock_snapshots": {"item_id": "Article", "on_hand": "Stock"},
+}
+
+
+def french(folder: Path, columns: dict[str, dict[str, str]] | None = None) -> Path:
+    """The clean dataset with French column names, and a config that says where each is."""
+
+    def renamed(table: str, frame: pd.DataFrame) -> pd.DataFrame:
+        return frame.rename(columns=FRENCH.get(table, {}))
+
+    out = exported(folder, renamed, sep=";")
+    lines = ["columns:"]
+    for table, names in (FRENCH if columns is None else columns).items():
+        lines.append(f"  {table}:")
+        lines.extend(f'    {column}: "{source}"' for column, source in names.items())
+    (out / "replenishlab.yaml").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out
+
+
+def test_the_config_says_where_an_export_keeps_each_column(tmp_path: Path) -> None:
+    dataset = assert_same_tables(tmp_path / "clean", french(tmp_path))
+    assert dataset.usable_items() == [("A", "MAIN"), ("B", "MAIN")]
+    assert "column 'Article' read as item_id" in notes(dataset)
+    assert "column 'Quantité' read as quantity" in notes(dataset)
+
+
+def test_the_export_s_name_is_matched_whatever_its_case(tmp_path: Path) -> None:
+    lower = {table: {c: s.upper() for c, s in names.items()} for table, names in FRENCH.items()}
+    assert_same_tables(tmp_path / "clean", french(tmp_path, lower))
+
+
+def test_a_dataset_written_back_by_the_tool_keeps_its_config(tmp_path: Path) -> None:
+    """A cut of the dataset is written with the documented names and the same config:
+    the mapping then finds nothing to rename, and that is not an error."""
+    from replenishlab.calibrate import dataset_until
+
+    dataset = load_dataset(french(tmp_path))
+    last = dataset.table("demand")["date"].max().date()
+    earlier = dataset_until(dataset, last, tmp_path / "cut")
+    assert earlier.quality.n_errors == 0
+    assert earlier.usable_items() == dataset.usable_items()
+    assert not any("read as" in message for message in notes(earlier))
+
+
+def test_a_mapped_column_the_file_lacks_is_named(tmp_path: Path) -> None:
+    wrong = {**FRENCH, "items": {"item_id": "Référence", "unit_cost": "Prix d'achat"}}
+    report = load_dataset(french(tmp_path, wrong)).quality
+    assert report.exit_code == 2
+    (issue,) = [issue for issue in report.log.issues("DQ-01") if issue.column == "item_id"]
+    assert "replenishlab.yaml says it is in column 'Référence'" in issue.message
+    assert "the file has: Article" in issue.message
+
+
+def test_two_columns_for_one_is_an_error(tmp_path: Path) -> None:
+    def both(table: str, frame: pd.DataFrame) -> pd.DataFrame:
+        if table == "demand":
+            frame["Menge"] = frame["quantity"]
+        return frame
+
+    out = exported(tmp_path, both)
+    (out / "replenishlab.yaml").write_text(
+        "columns:\n  demand:\n    quantity: Menge\n", encoding="utf-8"
+    )
+    report = load_dataset(out).quality
+    assert report.exit_code == 2
+    assert "two columns for one" in report.log.issues("DQ-01")[0].message
+
+
+@pytest.mark.parametrize(
+    ("content", "expected"),
+    [
+        ("columns:\n  articles:\n    item_id: Article\n", "no table is called 'articles'"),
+        ("columns:\n  items:\n    reference: Article\n", "no column is called 'reference'"),
+        ("columns:\n  items:\n    item_id: X\n    unit_cost: x\n", "given for two columns"),
+        ("columns:\n  items:\n    item_id: ''\n", "column name is empty"),
+    ],
+)
+def test_a_mapping_that_cannot_be_right_is_refused(
+    tmp_path: Path, content: str, expected: str
+) -> None:
+    folder = write_tables(tmp_path, base_tables())
+    (folder / "replenishlab.yaml").write_text(content, encoding="utf-8")
+    with pytest.raises(DatasetError, match=expected):
+        load_dataset(folder)

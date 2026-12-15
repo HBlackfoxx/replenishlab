@@ -370,9 +370,25 @@ report says, once per file or column, what was assumed (check DQ-17):
 
 One thing is not guessed: dates like `03/04/2025` when no date anywhere in
 the folder has a day above twelve. They are reported as errors, with the
-advice to write them `YYYY-MM-DD`. A column named in another language
-(`Article`, `Menge`) is not recognized either: the error lists the names the
-file has.
+advice to write them `YYYY-MM-DD`.
+
+A column named in another language (`Article`, `Menge`) cannot be recognized,
+and the error lists the names the file has. Say where each one is in
+`replenishlab.yaml`, and the export is read as it is, at every new export:
+
+```yaml
+columns:
+  items:
+    item_id: Article
+    unit_cost: Prix d'achat
+  demand:
+    date: Datum
+    quantity: Menge
+```
+
+On the left a column of the table above, on the right the name your export
+gives it. A table or a column that does not exist is refused when the file
+is read, with the names that do.
 
 `replenishlab validate FOLDER` then runs seventeen checks (DQ-01 to DQ-17) and
 gives every item a verdict: usable, usable with warnings, or excluded with
@@ -421,7 +437,9 @@ exports.
 2. **Export the tables** described in "Bringing your own data" as CSV files
    into one folder. `examples/templates/` holds a template of each, with the
    column names and two example rows. A year of history is a minimum; two
-   let the tool learn the seasons.
+   let the tool learn the seasons. If your system names its columns
+   differently, do not rename them at each export: say once where each one
+   is, under `columns` in `replenishlab.yaml` (the template shows how).
 
    | Export | Without it |
    |---|---|

@@ -12,6 +12,8 @@ from typing import Literal, Self
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from replenishlab.schema.tables import TABLES_BY_NAME
+
 CONFIG_FILE_NAME = "replenishlab.yaml"
 
 
@@ -69,10 +71,37 @@ class CalibrationConfig(_Model):
 
 
 class DatasetConfig(_Model):
+    """``columns`` says where an export keeps a column it names differently
+    (data schema, section 10): per table, the documented column and the name
+    the export gives it, as in ``columns: {items: {item_id: Article}}``."""
+
     dataset: DatasetInfo = DatasetInfo()
     costs: CostConfig = CostConfig()
     review_period_days: int = Field(default=1, ge=1)
     calibration: CalibrationConfig = CalibrationConfig()
+    columns: dict[str, dict[str, str]] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def _columns_are_of_the_schema(self) -> Self:
+        for table, names in self.columns.items():
+            if table not in TABLES_BY_NAME:
+                raise ValueError(
+                    f"columns: no table is called {table!r}; the tables are "
+                    f"{', '.join(TABLES_BY_NAME)}"
+                )
+            known = TABLES_BY_NAME[table].column_names
+            for column, source in names.items():
+                if column not in known:
+                    raise ValueError(
+                        f"columns.{table}: no column is called {column!r}; the columns are "
+                        f"{', '.join(known)}"
+                    )
+                if not source.strip():
+                    raise ValueError(f"columns.{table}.{column}: the export's column name is empty")
+            folded = [source.strip().casefold() for source in names.values()]
+            if len(set(folded)) != len(folded):
+                raise ValueError(f"columns.{table}: one export column is given for two columns")
+        return self
 
 
 def format_validation_error(error: ValidationError, source: str) -> str:
