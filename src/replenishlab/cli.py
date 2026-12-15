@@ -490,6 +490,7 @@ def backtest(
     typer.echo(f"  profiles:     {profiles_path}")
     typer.echo(f"  evaluation:   {markdown_path}")
     typer.echo(f"                {json_path}")
+    typer.echo(f"  to read:      {markdown_path.with_suffix('.html')} (opens in a browser)")
     raise typer.Exit(1 if result.twin.status == "failed" else 0)
 
 

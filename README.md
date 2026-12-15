@@ -119,6 +119,11 @@ always the same ones, whatever the result:
 | 9. Budgets | Simulated days and wall time spent on tuning, on training and on the evaluation |
 | 10. Limits | What the result rests on: assumptions, estimated demand on stockout days, an unvalidated simulator, assumed lead times |
 
+Each report is written three times: as Markdown, as JSON for programs, and
+as a self-contained HTML page (`evaluation_report.html`) that opens in a
+browser and prints, for readers who are not developers. The page is one
+file, runs no script and fetches nothing.
+
 A policy is said to **beat** another only when the confidence interval of
 their cost difference excludes zero; otherwise the two are called
 **indistinguishable**. The reference policy of the comparisons is the learned
@@ -457,7 +462,8 @@ exports.
    `--periods 4`: the same test on four periods in a row says far more than
    one season does. A few hundred items take a few minutes; no
    graphics card is needed. The last lines on the screen give what each rule
-   cost on the days set aside. Read `evaluation_report.md` for the rest: what each rule
+   cost on the days set aside. Open `evaluation_report.html` in a browser
+   for the rest (every report is written as a page as well): what each rule
    would have cost on those days, your own rule among them when you exported
    it, and the limits of the result.
 5. **Get an order list:** `replenishlab calibrate FOLDER`, which fits the

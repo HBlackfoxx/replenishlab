@@ -12,6 +12,7 @@ import numpy as np
 from replenishlab.calibrate.calibration import CalibratedItem, Calibration
 from replenishlab.calibrate.store import save_profiles
 from replenishlab.calibrate.twin import Comparison, TwinReport
+from replenishlab.render import write_page
 from replenishlab.schema.quality import MAX_CENSORED_SHARE
 from replenishlab.sim import DEMAND_CLASSES
 
@@ -476,11 +477,16 @@ def render_json(calibration: Calibration, twin: TwinReport) -> str:
 
 
 def write_calibration(calibration: Calibration, twin: TwinReport, out_dir: Path) -> list[Path]:
-    """Write the report (Markdown and JSON) and the item profiles; return the three paths."""
+    """Write the report (Markdown and JSON) and the item profiles; return the three paths.
+
+    The report is also written beside them as an HTML page.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     markdown_path, json_path = out_dir / MARKDOWN_FILE, out_dir / JSON_FILE
     profiles_path = out_dir / PROFILES_FILE
-    markdown_path.write_text(render_markdown(calibration, twin), encoding="utf-8", newline="\n")
+    markdown = render_markdown(calibration, twin)
+    markdown_path.write_text(markdown, encoding="utf-8", newline="\n")
+    write_page(markdown, markdown_path)
     json_path.write_text(render_json(calibration, twin), encoding="utf-8", newline="\n")
     save_profiles(profiles_path, calibration.profiles, dataset=calibration.dataset_name)
     return [markdown_path, json_path, profiles_path]

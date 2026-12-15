@@ -91,6 +91,18 @@ def test_backtest_turns_a_folder_into_every_report(run: Path) -> None:
     assert "demand there is estimated by the censoring correction" in markdown
 
 
+def test_every_report_is_also_a_page(run: Path) -> None:
+    """Requirement FR-EVA-11: an HTML page beside each Markdown report."""
+    for name in ("quality_report", "calibration_report", "evaluation_report"):
+        markdown = (run / f"{name}.md").read_text(encoding="utf-8")
+        page = (run / f"{name}.html").read_text(encoding="utf-8")
+        assert page.startswith("<!DOCTYPE html>")
+        title = markdown.splitlines()[0].removeprefix("# ")
+        assert f"<title>{title}</title>" in page
+        assert page.count("<table>") == page.count("</table>") > 0
+        assert "<script" not in page
+
+
 def test_backtest_report_holds_the_company_rule_and_both_history_brackets(run: Path) -> None:
     data = json.loads((run / "evaluation_report.json").read_text(encoding="utf-8"))
     assert data["focus"] == "company"

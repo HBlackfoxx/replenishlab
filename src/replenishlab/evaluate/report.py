@@ -32,6 +32,7 @@ from replenishlab.evaluate.statistics import (
 from replenishlab.evaluate.stress import SHOCKS
 from replenishlab.evaluate.study import Study
 from replenishlab.provenance import current_provenance
+from replenishlab.render import write_page
 from replenishlab.sim import DEMAND_CLASSES
 
 FloatArray = npt.NDArray[np.float64]
@@ -1095,8 +1096,12 @@ def render_json(study: Study, context: ReportContext) -> str:
 
 
 def write_report(study: Study, context: ReportContext, out_dir: Path) -> tuple[Path, Path]:
+    """Write the report as Markdown and JSON and return their paths; and, beside them,
+    the same report as an HTML page."""
     out_dir.mkdir(parents=True, exist_ok=True)
     markdown_path, json_path = out_dir / MARKDOWN_FILE, out_dir / JSON_FILE
-    markdown_path.write_text(render_markdown(study, context), encoding="utf-8", newline="\n")
+    markdown = render_markdown(study, context)
+    markdown_path.write_text(markdown, encoding="utf-8", newline="\n")
+    write_page(markdown, markdown_path)
     json_path.write_text(render_json(study, context), encoding="utf-8", newline="\n")
     return markdown_path, json_path

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from replenishlab.render import write_page
 from replenishlab.schema.dataset import QualityReport
 from replenishlab.schema.issues import CHECKS, Issue, Severity
 from replenishlab.schema.quality import ItemVerdict, Verdict
@@ -174,10 +175,16 @@ def render_json(report: QualityReport) -> str:
 
 
 def write_reports(report: QualityReport, out_dir: Path) -> tuple[Path, Path]:
-    """Write both forms of the report and return their paths."""
+    """Write the report as Markdown and JSON and return their paths.
+
+    The same report is written beside them as an HTML page, for a reader who
+    is not a developer.
+    """
     out_dir.mkdir(parents=True, exist_ok=True)
     markdown_path = out_dir / MARKDOWN_FILE
     json_path = out_dir / JSON_FILE
-    markdown_path.write_text(render_markdown(report), encoding="utf-8", newline="\n")
+    markdown = render_markdown(report)
+    markdown_path.write_text(markdown, encoding="utf-8", newline="\n")
+    write_page(markdown, markdown_path)
     json_path.write_text(render_json(report), encoding="utf-8", newline="\n")
     return markdown_path, json_path

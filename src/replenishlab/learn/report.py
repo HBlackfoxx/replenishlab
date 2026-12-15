@@ -10,6 +10,7 @@ from pathlib import Path
 from replenishlab.learn.artifact import save_policy
 from replenishlab.learn.trainer import TrainingResult, as_metadata
 from replenishlab.provenance import current_provenance
+from replenishlab.render import write_page
 
 POLICY_FILE = "policy.pt"
 HISTORY_FILE = "training_history.csv"
@@ -121,7 +122,9 @@ def write_training(result: TrainingResult, out_dir: Path) -> list[Path]:
             writer.writeheader()
             writer.writerows(result.history)
     report_path = out_dir / REPORT_FILE
-    report_path.write_text(render_markdown(result), encoding="utf-8", newline="\n")
+    markdown = render_markdown(result)
+    report_path.write_text(markdown, encoding="utf-8", newline="\n")
+    write_page(markdown, report_path)
     json_path = out_dir / JSON_FILE
     json_path.write_text(
         json.dumps({**metadata, "provenance": current_provenance().as_dict()}, indent=1) + "\n",
