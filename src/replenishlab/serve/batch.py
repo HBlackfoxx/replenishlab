@@ -16,12 +16,16 @@ import numpy as np
 import pandas as pd
 
 from replenishlab.calibrate.series import build_series
+from replenishlab.policies import CompanyPolicy
 from replenishlab.policies.sensing import WINDOW_DAYS
 from replenishlab.schema import Dataset
 from replenishlab.serve.recommender import ItemState, OpenOrder, Recommender
 from replenishlab.sim import ItemProfile
 
 NO_STOCK = "no_stock_level"
+COMPANY = "company_qty"
+"""What the company's own stated rule would order; a column of the list when the data
+holds a ``current_policy`` table, placed after what the classical rule would order."""
 COLUMNS = (
     "item_id",
     "location_id",
@@ -83,6 +87,10 @@ def order_list(
     the last stock snapshot carried forward to the last day with the
     movements recorded since; an item that never had a snapshot gets no
     recommendation, flagged ``no_stock_level``.
+
+    When the data holds the company's stated rules (``current_policy``), the
+    list has one more column, ``company_qty``: what the item's own rule would
+    order in that same state (FR-SRV-08). Empty for an item without a rule.
     """
     wanted = recommender.profiles if profiles is None else tuple(profiles)
     usable = set(dataset.usable_items())
@@ -145,6 +153,22 @@ def order_list(
     answers = {
         (answer.item_id, answer.location_id): answer for answer in recommender.recommend(states)
     }
+    stated: dict[tuple[str, str], float] | None = None
+    if "current_policy" in dataset.tables:
+        rules = dataset.table("current_policy")
+        known = {(p.item_id, p.location_id): p for p in wanted}
+        asked = [known[state.item_id, state.location_id] for state in states]
+        has_rule = CompanyPolicy.stated(rules, asked)
+        ruled = [profile for profile, has in zip(asked, has_rule, strict=True) if has]
+        stated = {}
+        if ruled:
+            mine = [state for state, has in zip(states, has_rule, strict=True) if has]
+            policy = CompanyPolicy.from_table(rules, ruled)
+            quantities = recommender.would_order(mine, ruled, policy)
+            stated = {
+                (state.item_id, state.location_id): quantity
+                for state, quantity in zip(mine, quantities, strict=True)
+            }
     for line in rows:
         answer = answers.get((str(line["item_id"]), str(line["location_id"])))
         if answer is None:
@@ -166,4 +190,9 @@ def order_list(
                 flags=";".join(answer.flags),
                 explanation=answer.explanation,
             )
-    return pd.DataFrame(rows, columns=list(COLUMNS))
+    columns = list(COLUMNS)
+    if stated is not None:
+        for line in rows:
+            line[COMPANY] = stated.get((str(line["item_id"]), str(line["location_id"])))
+        columns.insert(columns.index("classical_qty") + 1, COMPANY)
+    return pd.DataFrame(rows, columns=columns)

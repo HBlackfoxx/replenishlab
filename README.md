@@ -464,8 +464,10 @@ exports.
    models on all the history, then `replenishlab recommend FOLDER`. It
    writes `order_list.csv` (it opens in a spreadsheet): for each item what is on hand and on order
    according to your files, the quantity to order now, the stock level it
-   aims at, and a sentence saying why. Nothing is ordered: it is a list to
-   compare with what the planner would do.
+   aims at, and a sentence saying why. If you exported your reorder
+   settings, a column `company_qty` gives what your own rule would order in
+   that same state, so the lines that differ stand out. Nothing is ordered:
+   it is a list to compare with what the planner would do.
 
 What would help the project, if the company agrees to share it: the
 evaluation report, or only its table of costs on the held-out days. No row

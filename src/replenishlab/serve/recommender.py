@@ -368,6 +368,38 @@ class Recommender:
             answers.update(zip(positions, made, strict=True))
         return [answers[position] for position in range(len(states))]
 
+    def would_order(
+        self, states: Sequence[ItemState], profiles: Sequence[ItemProfile], policy: Policy
+    ) -> list[float]:
+        """What another policy would order in the very states a recommendation reads.
+
+        ``policy`` holds one rule per item of ``profiles``, in their order (the
+        company's stated rules, for instance), and every state is one of those
+        items. Each quantity goes through the order constraints, as a
+        recommendation does. One figure per state, in order.
+        """
+        position = {_key(p.item_id, p.location_id): row for row, p in enumerate(profiles)}
+        quantities = [0.0] * len(states)
+        by_day: dict[dt.date, list[int]] = {}
+        for at, state in enumerate(states):
+            by_day.setdefault(state.as_of, []).append(at)
+        for day, where in by_day.items():
+            group = [states[at] for at in where]
+            index = np.asarray(
+                [position[_key(state.item_id, state.location_id)] for state in group],
+                dtype=np.int64,
+            )
+            batch = ItemBatch.from_profiles([profiles[int(row)] for row in index], 1)
+            rule = policy.subset(index)
+            rule.reset(batch)
+            observation = self._observation(day, group, batch, rule.history_days)
+            raw = np.asarray(rule.act(observation), dtype=np.float64)
+            raw = np.where(np.isfinite(raw), np.maximum(raw, 0.0), 0.0)
+            feasible = apply_constraints(raw, batch.pack_size, batch.moq, batch.max_order_qty)
+            for at, quantity in zip(where, feasible, strict=True):
+                quantities[at] = float(quantity)
+        return quantities
+
     def _nothing(self, state: ItemState, flag: str, text: str) -> Recommendation:
         return Recommendation(
             recommendation_id=uuid.uuid4().hex,

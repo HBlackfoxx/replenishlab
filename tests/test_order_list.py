@@ -7,6 +7,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
 from typer.testing import CliRunner
@@ -15,11 +16,19 @@ from replenishlab.cli import app
 from replenishlab.evaluate.study import SENSING
 from replenishlab.schema import load_dataset
 from replenishlab.serve import ItemState, OpenOrder, Recommender, ServingSettings, order_list
-from replenishlab.serve.batch import COLUMNS, NO_STOCK
+from replenishlab.serve.batch import COLUMNS, COMPANY, NO_STOCK
+from replenishlab.sim import apply_constraints
 from tests.test_backtest import synth
 
 runner = CliRunner()
 QUICK = ServingSettings(tune_scenarios=2, tune_days=120)
+
+
+def with_company(columns: tuple[str, ...] = COLUMNS) -> list[str]:
+    """The columns of a list made from data that holds the company's stated rules."""
+    names = list(columns)
+    names.insert(names.index("classical_qty") + 1, COMPANY)
+    return names
 
 
 def records(frame: pd.DataFrame) -> list[dict[str, Any]]:
@@ -51,7 +60,7 @@ def test_the_list_reads_each_item_as_the_tables_leave_it(
     stock = pd.read_csv(company / "stock_snapshots.csv", parse_dates=["date"])
     bought = pd.read_csv(company / "purchase_orders.csv", parse_dates=["order_date"])
     last = demand["date"].max()
-    assert list(orders.columns) == list(COLUMNS)
+    assert list(orders.columns) == with_company()
     assert len(orders) == 12
     # "Now" is the day after the last day of sales.
     assert set(orders["as_of"]) == {(last + pd.Timedelta(days=1)).date().isoformat()}
@@ -118,6 +127,42 @@ def test_each_line_is_the_answer_the_server_would_give(
     assert compared >= 3
 
 
+def test_the_company_s_own_rule_is_shown_beside_each_line(
+    company: Path, run: Path, orders: pd.DataFrame, tmp_path: Path
+) -> None:
+    """Requirement FR-SRV-08: what the stated rule would order in the very same state."""
+    rules = pd.read_csv(company / "current_policy.csv").set_index("item_id")
+    items = pd.read_csv(company / "items.csv").set_index("item_id")
+    differing = 0
+    for row in records(orders):
+        rule, item = rules.loc[row["item_id"]], items.loc[row["item_id"]]
+        position = row["on_hand"] + row["on_order"]
+        if rule["policy_type"] == "min_max":
+            wanted = rule["max_qty"] - position if position <= rule["min_qty"] else 0.0
+        elif rule["policy_type"] == "reorder_point_fixed_qty":
+            wanted = rule["order_qty"] if position <= rule["min_qty"] else 0.0
+        else:
+            wanted = rule["max_qty"] - position
+        limit = item.get("max_order_qty", float("nan"))
+        expected = apply_constraints(
+            np.asarray([max(float(wanted), 0.0)]),
+            np.asarray([float(item["pack_size"])]),
+            np.asarray([float(item["moq"])]),
+            np.asarray([float("inf") if pd.isna(limit) else float(limit)]),
+        )[0]
+        assert row[COMPANY] == pytest.approx(float(expected)), row["item_id"]
+        differing += row[COMPANY] != row["recommended_qty"]
+    assert differing > 0  # the list says something the company's rules do not
+
+    # Data without stated rules: the list simply has no such column.
+    copy = tmp_path / "data"
+    shutil.copytree(company, copy)
+    (copy / "current_policy.csv").unlink()
+    plain = order_list(load_dataset(copy), Recommender.from_folder(run, settings=QUICK))
+    assert list(plain.columns) == list(COLUMNS)
+    pd.testing.assert_series_equal(plain["recommended_qty"], orders["recommended_qty"])
+
+
 def test_an_item_without_a_stock_level_gets_no_recommendation(
     company: Path, run: Path, tmp_path: Path
 ) -> None:
@@ -143,7 +188,8 @@ def test_recommend_command_writes_the_file(company: Path, run: Path, tmp_path: P
     assert "12 items" in made.output
     assert f"policy: {SENSING}:" in made.output
     written = pd.read_csv(out)
-    assert list(written.columns) == list(COLUMNS)
+    assert list(written.columns) == with_company()
+    assert "your stated rules, in the same state:" in made.output
     assert len(written) == 12
     assert dt.date.fromisoformat(written["as_of"].iloc[0])
     # Without --out the file lands beside the profiles.

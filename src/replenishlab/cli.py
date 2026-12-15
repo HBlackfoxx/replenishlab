@@ -628,7 +628,10 @@ def recommend(
     forward with the movements recorded since; what is on order is every
     purchase order line without a receipt. Each line carries the quantity,
     the stock level it aims at, what the classical rule would order and a
-    sentence saying why. No server is started and nothing is sent anywhere.
+    sentence saying why. When the folder holds the company's stated rules
+    (current_policy), a column company_qty gives what the item's own rule
+    would order in the same state. No server is started and nothing is sent
+    anywhere.
 
     The profiles should be fitted on all the history: run `calibrate` first.
     A backtest with --holdout-days leaves profiles that stop before the days
@@ -680,6 +683,12 @@ def recommend(
         f"{int(to_order.sum())} to order ({float(quantity[to_order].sum()):,.0f} units in all)"
         + (f", {without} without a recommendation" if without else "")
     )
+    if "company_qty" in orders.columns:
+        own = orders["company_qty"]
+        typer.echo(
+            f"  your stated rules, in the same state: {int((own.fillna(0) > 0).sum())} items "
+            f"to order ({float(own.fillna(0).sum()):,.0f} units in all)"
+        )
     typer.echo(f"  policy: {recommender.policy_version}")
     typer.echo(f"  file:   {path}")
 
