@@ -43,6 +43,11 @@ CHECKS: tuple[Check, ...] = (
     Check("DQ-14", "Fewer than eight receipts (lead time will be pooled)", (Severity.INFO,)),
     Check("DQ-15", "Negative stock in snapshots", (Severity.WARNING,)),
     Check("DQ-16", "Inconsistent order constraints", (Severity.ERROR,)),
+    Check(
+        "DQ-17",
+        "File read in another form than the documented one (separator, encoding, dates, numbers)",
+        (Severity.INFO,),
+    ),
 )
 
 CHECKS_BY_ID: dict[str, Check] = {check.id: check for check in CHECKS}

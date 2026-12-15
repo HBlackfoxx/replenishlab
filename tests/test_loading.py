@@ -1,13 +1,15 @@
-"""Loading canonical tables: file formats, types, defaults, config (FR-ING-01, 02, 04)."""
+"""Loading canonical tables: file formats, types, defaults, config (FR-ING-01, 02, 04, 07)."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pandas as pd
 import pytest
 
-from replenishlab.schema import DatasetError, load_dataset
+from replenishlab.schema import Dataset, DatasetError, load_dataset
 from tests.builders import base_tables, drop_column, write_tables
 
 
@@ -145,3 +147,166 @@ def test_broken_config_names_the_problem(tmp_path: Path, content: str, expected:
 def test_missing_folder_is_a_dataset_error(tmp_path: Path) -> None:
     with pytest.raises(DatasetError, match="not a folder"):
         load_dataset(tmp_path / "nowhere")
+
+
+# --------------------------------------------------------------------------------------
+# Files as spreadsheets and ERPs really write them (FR-ING-07, check DQ-17)
+# --------------------------------------------------------------------------------------
+
+
+def exported(
+    folder: Path,
+    change: Callable[[str, pd.DataFrame], pd.DataFrame] | None = None,
+    **how: Any,
+) -> Path:
+    """The clean dataset written another way: each table through ``change``, then ``to_csv``."""
+    source = write_tables(folder / "clean", base_tables())
+    out = folder / "export"
+    out.mkdir()
+    for path in sorted(source.glob("*.csv")):
+        frame = pd.read_csv(path, dtype=str, keep_default_na=False)
+        if change is not None:
+            frame = change(path.stem, frame)
+        frame.to_csv(out / path.name, index=False, **how)
+    return out
+
+
+def assert_same_tables(folder: Path, other: Path, *, but: tuple[str, ...] = ()) -> Dataset:
+    clean, read = load_dataset(folder), load_dataset(other)
+    assert read.quality.n_errors == 0, read.quality.log.issues("DQ-01")[:3]
+    for name, frame in clean.tables.items():
+        left_out = [column for column in but if column in frame.columns]
+        pd.testing.assert_frame_equal(
+            read.table(name).drop(columns=left_out), frame.drop(columns=left_out)
+        )
+    return read
+
+
+def notes(dataset: Dataset) -> set[str]:
+    return {issue.message for issue in dataset.quality.log.issues("DQ-17")}
+
+
+def test_a_spreadsheet_set_to_a_decimal_comma_is_read_as_it_writes(tmp_path: Path) -> None:
+    """Semicolons between columns, commas in numbers, Windows text: Excel in much of Europe."""
+
+    def european(table: str, frame: pd.DataFrame) -> pd.DataFrame:
+        for column in ("unit_cost", "unit_price"):
+            if column in frame.columns:
+                frame[column] = frame[column].str.replace(".", ",", regex=False)
+        if "description" in frame.columns:
+            frame["description"] = "Pièce détachée n° " + frame["item_id"]
+        return frame
+
+    folder = exported(tmp_path, european, sep=";", encoding="cp1252")
+    dataset = assert_same_tables(tmp_path / "clean", folder, but=("description",))
+    assert dataset.table("items").loc[2, "description"] == "Pièce détachée n° A"
+    assert dataset.table("items").loc[2, "unit_cost"] == 2.0
+    assert notes(dataset) == {
+        "columns are separated by semicolons",
+        "text read as Windows-1252: the file is not UTF-8",
+        "numbers are written with a decimal comma",
+    }
+    # They are facts about the files, not defects: nothing is left out for them.
+    assert dataset.quality.exit_code == 0
+    assert dataset.usable_items() == [("A", "MAIN"), ("B", "MAIN")]
+
+
+@pytest.mark.parametrize(
+    ("written", "note"),
+    [
+        ("%d/%m/%Y", "dates are written day/month/year"),
+        ("%d.%m.%Y", "dates are written day/month/year"),
+        ("%d-%m-%Y %H:%M", "dates are written day/month/year"),
+        ("%m/%d/%Y", "dates are written month/day/year"),
+        ("%Y-%m-%d %H:%M:%S", None),
+        ("%Y/%m/%d", None),
+    ],
+)
+def test_dates_are_read_as_the_export_writes_them(
+    tmp_path: Path, written: str, note: str | None
+) -> None:
+    def dated(table: str, frame: pd.DataFrame) -> pd.DataFrame:
+        for column in frame.columns:
+            if "date" in column:
+                days = pd.to_datetime(frame[column].where(frame[column] != ""), format="%Y-%m-%d")
+                frame[column] = days.dt.strftime(written).fillna("")
+        return frame
+
+    dataset = assert_same_tables(tmp_path / "clean", exported(tmp_path, dated))
+    assert notes(dataset) == ({note} if note else set())
+
+
+def test_dates_that_read_two_ways_are_not_guessed(tmp_path: Path) -> None:
+    """03/04/2025 is the third of April or the fourth of March. With no day above the
+    twelfth in the column there is no telling, and a wrong guess would go unnoticed."""
+
+    def early_days(table: str, frame: pd.DataFrame) -> pd.DataFrame:
+        if table != "demand":
+            return frame
+        days = pd.to_datetime(frame["date"])
+        frame = frame[days.dt.day <= 12].copy()
+        frame["date"] = days[days.dt.day <= 12].dt.strftime("%d/%m/%Y")
+        return frame
+
+    dataset = load_dataset(exported(tmp_path, early_days))
+    issues = dataset.quality.log.issues("DQ-01")
+    assert issues and all(issue.column == "date" for issue in issues)
+    assert "reads two ways" in issues[0].message
+    assert "YYYY-MM-DD" in issues[0].message
+    assert notes(dataset) == set()
+
+
+@pytest.mark.parametrize(
+    ("separator", "first", "second", "values", "note"),
+    [
+        (",", "1,234.50", "5", (1234.5, 5.0), "thousands are separated by commas"),
+        (",", "1,234", "5", (1234.0, 5.0), "thousands are separated by commas"),
+        (",", "1.234,50", "5", (1234.5, 5.0), "numbers are written with a decimal comma"),
+        (",", "0,125", "2,5", (0.125, 2.5), "numbers are written with a decimal comma"),
+        (";", "1,234", "5", (1.234, 5.0), "numbers are written with a decimal comma"),
+        (";", "12.5", "1.234", (12.5, 1.234), None),
+        (",", "1 234.50", "5", (1234.5, 5.0), "thousands are separated by spaces"),
+        (",", "1'234.50", "5", (1234.5, 5.0), "thousands are separated by spaces"),
+    ],
+)
+def test_numbers_are_read_as_the_export_writes_them(
+    tmp_path: Path,
+    separator: str,
+    first: str,
+    second: str,
+    values: tuple[float, float],
+    note: str | None,
+) -> None:
+    def priced(table: str, frame: pd.DataFrame) -> pd.DataFrame:
+        if table == "items":
+            frame["unit_cost"] = [first, second]
+        return frame
+
+    dataset = load_dataset(exported(tmp_path, priced, sep=separator))
+    assert dataset.quality.log.issues("DQ-01") == []
+    assert tuple(dataset.table("items")["unit_cost"]) == pytest.approx(values)
+    found = {message for message in notes(dataset) if "separated by semicolons" not in message}
+    assert found == ({note} if note else set())
+
+
+def test_a_decimal_comma_and_spaces_between_thousands_together(tmp_path: Path) -> None:
+    def priced(table: str, frame: pd.DataFrame) -> pd.DataFrame:
+        if table == "items":
+            frame["unit_cost"] = ["1 234,50", "5,5"]
+        return frame
+
+    dataset = load_dataset(exported(tmp_path, priced, sep=";"))
+    assert tuple(dataset.table("items")["unit_cost"]) == (1234.5, 5.5)
+    assert {"thousands are separated by spaces", "numbers are written with a decimal comma"} <= (
+        notes(dataset)
+    )
+
+
+def test_column_names_are_read_whatever_their_spelling(tmp_path: Path) -> None:
+    def titled(table: str, frame: pd.DataFrame) -> pd.DataFrame:
+        return frame.rename(columns=lambda name: name.replace("_", " ").title())
+
+    folder = exported(tmp_path, titled)
+    assert "Item Id" in (folder / "items.csv").read_text(encoding="utf-8").splitlines()[0]
+    dataset = assert_same_tables(tmp_path / "clean", folder)
+    assert notes(dataset) == set()

@@ -43,7 +43,7 @@ class TableSummary:
 
 @dataclass
 class QualityReport:
-    """Results of checks DQ-01 to DQ-16 for one data folder.
+    """Results of checks DQ-01 to DQ-17 for one data folder.
 
     ``blocked`` lists the reasons the pipeline cannot continue at all (a
     required table or column is missing). Errors that only remove rows or
@@ -191,10 +191,15 @@ def load_dataset(data_dir: Path | str, *, max_examples: int = 1000) -> Dataset:
 
     parsed: dict[str, ParsedTable] = {}
     files: dict[str, str | None] = {}
+    # Dates written year last (31/03/2025): the first table that shows whether the day
+    # or the month comes first answers for the tables whose own dates do not tell.
+    date_order: str | None = None
     for table in TABLES:
         file = find_table_file(path, table, log)
         files[table.name] = file.name if file else None
-        result = parse_table(table, file, log) if file else None
+        result = parse_table(table, file, log, date_order) if file else None
+        if result is not None and date_order is None:
+            date_order = result.date_order
         if result is not None and result.usable:
             parsed[table.name] = result
         elif table.required:

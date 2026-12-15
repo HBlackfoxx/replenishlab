@@ -350,12 +350,31 @@ An optional `stock_adjustments.csv` (**`date`**, **`item_id`**, **`quantity`**,
 `reason`, `location_id`) records stock changes that are neither sales nor
 receipts: scrap, count corrections, transfers.
 
-Dates are written `YYYY-MM-DD`. Extra columns are ignored. No customer or
-employee data is needed or wanted. An optional `replenishlab.yaml` in the
+Dates are best written `YYYY-MM-DD`. Extra columns are ignored. No customer
+or employee data is needed or wanted. An optional `replenishlab.yaml` in the
 same folder holds the currency and the cost assumptions; without it, defaults
 are used.
 
-`replenishlab validate FOLDER` then runs sixteen checks (DQ-01 to DQ-16) and
+A CSV file is read as spreadsheets and ERPs really write it, and the quality
+report says, once per file or column, what was assumed (check DQ-17):
+
+| In the export | How it is read |
+|---|---|
+| Columns separated by semicolons, tabs or vertical bars | Detected from the header line |
+| Text in Windows-1252 (accents from Excel on Windows), or UTF-8 with or without a byte-order mark | Detected |
+| `12,5` and `1.234,56` (decimal comma) | As 12.5 and 1234.56, when the column shows a comma cannot be anything else, or when the file is separated by semicolons |
+| `1,234.56`, `1 234,56`, `1'234.56` (separators between thousands) | As 1234.56 |
+| `31/03/2025`, `31.03.2025`, `03/31/2025`, with or without a time | Day first or month first as the dates themselves show (a number above twelve); a table that does not show it follows the tables that do |
+| `2025-03-31 00:00:00`, `2025/03/31` | As 2025-03-31 |
+| `Item ID`, `item-id`, `Unit Cost` as column names | As `item_id`, `unit_cost` |
+
+One thing is not guessed: dates like `03/04/2025` when no date anywhere in
+the folder has a day above twelve. They are reported as errors, with the
+advice to write them `YYYY-MM-DD`. A column named in another language
+(`Article`, `Menge`) is not recognized either: the error lists the names the
+file has.
+
+`replenishlab validate FOLDER` then runs seventeen checks (DQ-01 to DQ-17) and
 gives every item a verdict: usable, usable with warnings, or excluded with
 the reason. Each finding names the file, the row and the column. The data
 files are never modified.

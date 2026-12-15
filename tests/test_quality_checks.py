@@ -1,4 +1,4 @@
-"""Every check DQ-01 to DQ-16 is triggered by a deliberately broken dataset.
+"""Every check DQ-01 to DQ-17 is triggered by a deliberately broken dataset.
 
 Milestone M1 acceptance: each check is reported with file, row and column
 (as precisely as the check allows: a check about an item as a whole has no
@@ -160,8 +160,8 @@ CASES = [
     ),
     Case(
         "DQ-01",
-        "date not in ISO form",
-        _set("demand", demand_index(5, "A"), "date", "14/03/2025"),
+        "date not understood",
+        _set("demand", demand_index(5, "A"), "date", "14 March 2025"),
         Severity.ERROR,
         "demand.csv",
         file_row(demand_index(5, "A")),
@@ -458,6 +458,18 @@ CASES = [
         "max_order_qty",
         "A",
         Verdict.EXCLUDED,
+    ),
+    # DQ-17: a file read in another form than the documented one. A fact, not a defect.
+    Case(
+        "DQ-17",
+        "decimal comma",
+        _set("items", 0, "unit_cost", "2,5"),
+        Severity.INFO,
+        "items.csv",
+        None,
+        "unit_cost",
+        None,
+        Verdict.USABLE,
     ),
 ]
 
