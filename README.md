@@ -403,7 +403,22 @@ writes reports beside them, and sends nothing anywhere. No ERP connection is
 needed, whatever the system (SAP, Dynamics, NetSuite, a spreadsheet): only
 exports.
 
-1. **Export the tables** described in "Bringing your own data" as CSV files
+1. **Install it.** Python 3.12 or newer is needed
+   ([python.org](https://www.python.org/downloads/); on Windows, tick "Add
+   Python to PATH"). Download the code from
+   [github.com/HBlackfoxx/replenishlab](https://github.com/HBlackfoxx/replenishlab)
+   (the green "Code" button, then "Download ZIP"), unzip it, open a terminal
+   in the unzipped folder and run
+
+   ```
+   python -m pip install .
+   ```
+
+   It takes a minute or two and installs nothing for graphics cards.
+   `replenishlab --help` then lists the commands. Every report is written
+   under `.local/runs/<name of your data>/` in the folder the commands are
+   run from, and each command prints the path of what it wrote.
+2. **Export the tables** described in "Bringing your own data" as CSV files
    into one folder. `examples/templates/` holds a template of each, with the
    column names and two example rows. A year of history is a minimum; two
    let the tool learn the seasons.
@@ -416,19 +431,20 @@ exports.
    | Stock on hand per item and day (or at least today's) | The simulator cannot be checked against what happened, and no order list can be made |
    | The reorder settings in use today | The report cannot say how the tool's rules compare with yours |
 
-2. **Check the files:** `replenishlab validate FOLDER`. The report names
+3. **Check the files:** `replenishlab validate FOLDER`. The report names
    every problem by file, row and column, and says which items can be used.
-3. **Run the test:** `replenishlab backtest FOLDER --holdout-days 90`. It
+4. **Run the test:** `replenishlab backtest FOLDER --holdout-days 90`. It
    fits the models on all but the last 90 days, tunes the rules, and replays
    those 90 days as they happened. With two years of history, add
    `--periods 4`: the same test on four periods in a row says far more than
    one season does. A few hundred items take a few minutes; no
-   graphics card is needed. Read `evaluation_report.md`: what each rule
+   graphics card is needed. The last lines on the screen give what each rule
+   cost on the days set aside. Read `evaluation_report.md` for the rest: what each rule
    would have cost on those days, your own rule among them when you exported
    it, and the limits of the result.
-4. **Get an order list:** `replenishlab calibrate FOLDER`, which fits the
+5. **Get an order list:** `replenishlab calibrate FOLDER`, which fits the
    models on all the history, then `replenishlab recommend FOLDER`. It
-   writes `order_list.csv`: for each item what is on hand and on order
+   writes `order_list.csv` (it opens in a spreadsheet): for each item what is on hand and on order
    according to your files, the quantity to order now, the stock level it
    aims at, and a sentence saying why. Nothing is ordered: it is a list to
    compare with what the planner would do.
