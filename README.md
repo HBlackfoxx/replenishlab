@@ -426,17 +426,19 @@ exports.
 
 1. **Install it.** Python 3.12 or newer is needed
    ([python.org](https://www.python.org/downloads/); on Windows, tick "Add
-   Python to PATH"). Download the code from
-   [github.com/HBlackfoxx/replenishlab](https://github.com/HBlackfoxx/replenishlab)
-   (the green "Code" button, then "Download ZIP"), unzip it, open a terminal
-   in the unzipped folder and run
+   Python to PATH"). Download the latest numbered version from the
+   [releases page](https://github.com/HBlackfoxx/replenishlab/releases/latest)
+   ("Source code (zip)" under "Assets"), unzip it, open a terminal in the
+   unzipped folder and run
 
    ```
    python -m pip install .
    ```
 
    It takes a minute or two and installs nothing for graphics cards.
-   `replenishlab --help` then lists the commands. Every report is written
+   `replenishlab --help` then lists the commands and `replenishlab
+   --version` prints the version: quote it when you report what you found,
+   so that it is clear which code produced it. Every report is written
    under `.local/runs/<name of your data>/` in the folder the commands are
    run from, and each command prints the path of what it wrote.
 2. **Export the tables** described in "Bringing your own data" as CSV files

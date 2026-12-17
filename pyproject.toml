@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "replenishlab"
-version = "0.1.0.dev0"
+version = "0.1.0"
 description = "From ERP exports to a calibrated inventory simulator, learned replenishment policies and an honest comparison with classical ones."
 readme = "README.md"
 license = "Apache-2.0"
